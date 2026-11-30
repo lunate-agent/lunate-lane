@@ -218,6 +218,35 @@ def harness_lines(stats: list, stats_all: list, merged: list) -> list[str]:
     return lines
 
 
+def model_lines(stats_week: list, stats_all: list, merged_week: list) -> list[str]:
+    """One line per harness **and model** over the last week: sessions, merges, send-back rate.
+
+    The harness line above says what happened since yesterday; this one exists so a week of worker models can be
+    compared side by side. A merge counts for the pair of its card's last session, exactly as the harness line
+    counts it; the send-back rate is the sessions the reviewer's request for changes started, over the sessions
+    that pushed a commit. A row recorded before the model was logged is named `model unrecorded`, never dropped.
+    """
+    last_pair = {}
+    for row in sorted(stats_all, key=lambda r: r.get("at") or 0):
+        last_pair[row.get("card")] = (row.get("harness"), row.get("model"))
+    merged_cards = [ref.get("number") for m in merged_week for ref in (m.get("closingIssuesReferences") or [])[:1]]
+    pairs = sorted({(r.get("harness"), r.get("model")) for r in stats_week}
+                   | {last_pair[c] for c in merged_cards if c in last_pair},
+                   key=lambda pair: (pair[0] != "pi", str(pair[1])))
+    if not pairs:
+        return ["Harnesses and models, last 7 days: no sessions"]
+    lines = ["Harnesses and models, last 7 days:"]
+    for harness_name, model in pairs:
+        rows = [r for r in stats_week if (r.get("harness"), r.get("model")) == (harness_name, model)]
+        merges = [c for c in merged_cards if last_pair.get(c) == (harness_name, model)]
+        pushed = sum(1 for r in rows if r.get("new_commit"))
+        sendbacks = sum(1 for r in rows if r.get("kind") == "send-back")
+        rate = f"{sendbacks / pushed:.0%}" if pushed else "–"
+        lines.append(f"  {harness_name}/{model or 'model unrecorded'}: {len(rows)} session(s), "
+                     f"{len(merges)} merge(s), send-back {rate}")
+    return lines
+
+
 def _gb(size: int) -> str:
     return f"{size / 1024 ** 3:.1f} GB"
 
@@ -255,7 +284,8 @@ def compose(cfg: common.Config, cards: list, pulls: list, merged: list, required
             requeued: dict | None = None, queue_events: list | None = None, flag_errors: dict | None = None,
             codeowners: tuple = (), stats: list | None = None, stats_all: list | None = None,
             scratch: list | None = None, releasing: str = "", train: tuple | None = None,
-            lane_code: dict | None = None) -> str:
+            lane_code: dict | None = None, stats_week: list | None = None,
+            merged_week: list | None = None) -> str:
     running = running or {}
     parked = parked or {}
     flight = in_flight(cfg, pulls, running, frozenset(parked))
@@ -288,6 +318,8 @@ def compose(cfg: common.Config, cards: list, pulls: list, merged: list, required
                  else "Kept by cleanup: none")
     lines += [f"  card #{number} — {kept[number]}" for number in sorted(kept)]
     lines += harness_lines(stats or [], stats_all if stats_all is not None else (stats or []), merged)
+    lines += model_lines(stats_week or [], stats_all if stats_all is not None else (stats or []),
+                         merged_week or [])
     lines.append(f"Merged since yesterday ({len(merged)}):" if merged else "Merged since yesterday: none")
     lines += [f"  #{m['number']} {str(m.get('title') or '')[:60]}" for m in merged]
     return "\n".join(lines)
@@ -300,6 +332,7 @@ def tick() -> None:
     cards = github.milestone_cards(cfg)
     pulls = [github.pull(cfg, p.number) for p in github.open_pulls(cfg)]
     merged = merged_since(cfg, now - datetime.timedelta(days=1))
+    merged_week = merged_since(cfg, now - datetime.timedelta(days=7))
     decisions = github.decision_issues(cfg)
     message = compose(cfg, cards, pulls, merged, required, now, harness.parked_info(), harness.running_workers(),
                       cleanup.read_held(), decisions, harness.died_info(),
@@ -307,7 +340,9 @@ def tick() -> None:
                       harness.queue_events((now - datetime.timedelta(days=1)).timestamp()), parked.errors(),
                       github.codeowners(cfg), harness.session_stats((now - datetime.timedelta(days=1)).timestamp()),
                       harness.session_stats(), harness.large_scratch(cfg),
-                      release.status() if release.intent() else "", train_held(cfg), harness.lane_code())
+                      release.status() if release.intent() else "", train_held(cfg), harness.lane_code(),
+                      harness.session_stats((now - datetime.timedelta(days=7)).timestamp()),
+                      merged_week)
     latest = common.state_dir("digest") / "latest.md"
     try:
         latest.write_text(message + "\n", encoding="utf-8")
