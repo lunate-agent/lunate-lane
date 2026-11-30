@@ -163,6 +163,27 @@ class FinishedCardTests(unittest.TestCase):
     def log(self):
         return (self.cfg.state / "logs" / "feed.log").read_text()
 
+    def test_cron_s_path_without_usr_sbin_still_finds_lsof_and_stops_the_process(self) -> None:
+        """#85 under cron, 30 Nov from 21:10: crontab's PATH is /usr/bin:/bin, `lsof` lives in /usr/sbin, the bare
+        name raised FileNotFoundError, and every tick kept the worktrees of #1064, #1072 and #1077."""
+        path = self.card(1064)
+        proc = self.spawn(path)
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):
+            self.assertEqual(harness.lsof_path(), harness.LSOF_FALLBACK)
+            stopped = harness.stop_processes_in(path, grace=1.0)
+        self.assertEqual(len(stopped), 1)
+        self.assertIn(f"pid {proc.pid}", stopped[0])
+        self.assertIsNotNone(proc.wait(timeout=10))
+
+    def test_no_lsof_anywhere_is_named_with_both_places_looked(self) -> None:
+        path = self.card(1072)
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}), \
+                mock.patch.object(harness, "LSOF_FALLBACK", str(self.state.root / "no-such" / "lsof")):
+            with self.assertRaises(harness.ProcessesError) as caught:
+                harness.stop_processes_in(path)
+        self.assertIn("PATH (/usr/bin:/bin)", str(caught.exception))
+        self.assertIn(str(self.state.root / "no-such" / "lsof"), str(caught.exception))
+
     def test_a_process_that_survives_sigkill_is_named_and_its_worktree_kept(self) -> None:
         path = self.card(781)
         proc = self.spawn(path)
