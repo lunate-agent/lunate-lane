@@ -317,3 +317,58 @@ class QueueDigestTests(unittest.TestCase):
             self.assertEqual(harness.queue_events(datetime.datetime.now().timestamp() + 60), [])
         finally:
             state.close()
+
+
+class ModelLinesTests(unittest.TestCase):
+    """The week's per-harness-and-model lines, so worker models can be compared over a week (2026-11-30)."""
+
+    def rows(self) -> list:
+        return [
+            {"at": 1, "harness": "pi", "model": "opencode-go/deepseek-v4.1-flash", "card": 1,
+             "kind": "new", "new_commit": True},
+            {"at": 2, "harness": "pi", "model": "opencode-go/glm-5.3-flash", "card": 2,
+             "kind": "send-back", "new_commit": True},
+            {"at": 3, "harness": "pi", "model": "opencode-go/glm-5.3-flash", "card": 2,
+             "kind": "new", "new_commit": False},
+            {"at": 4, "harness": "lunate", "model": "opencode-go/deepseek-v4.1-flash", "card": 3,
+             "kind": "new", "new_commit": True},
+        ]
+
+    def test_one_line_per_harness_and_model_with_sessions_merges_and_send_back_rate(self) -> None:
+        rows = self.rows()
+        merged = [{"number": 9, "closingIssuesReferences": [{"number": 1}]}]
+
+        lines = digest.model_lines(rows, rows, merged)
+
+        self.assertEqual("Harnesses and models, last 7 days:", lines[0])
+        self.assertEqual("  pi/opencode-go/deepseek-v4.1-flash: 1 session(s), 1 merge(s), send-back 0%", lines[1])
+        self.assertEqual("  pi/opencode-go/glm-5.3-flash: 2 session(s), 0 merge(s), send-back 100%", lines[2])
+        self.assertEqual("  lunate/opencode-go/deepseek-v4.1-flash: 1 session(s), 0 merge(s), send-back 0%", lines[3])
+
+    def test_a_merge_counts_for_the_pair_of_its_cards_last_session(self) -> None:
+        rows = self.rows()
+        merged = [{"number": 11, "closingIssuesReferences": [{"number": 2}]}]
+
+        lines = digest.model_lines(rows, rows, merged)
+
+        self.assertEqual("  pi/opencode-go/glm-5.3-flash: 2 session(s), 1 merge(s), send-back 100%", lines[2])
+
+    def test_a_session_recorded_before_the_model_was_logged_is_named_not_dropped(self) -> None:
+        rows = [{"at": 1, "harness": "pi", "card": 1, "kind": "new", "new_commit": True}]
+
+        lines = digest.model_lines(rows, rows, [])
+
+        self.assertEqual(["Harnesses and models, last 7 days:",
+                          "  pi/model unrecorded: 1 session(s), 0 merge(s), send-back 0%"], lines)
+
+    def test_a_week_with_no_sessions_says_so(self) -> None:
+        self.assertEqual(["Harnesses and models, last 7 days: no sessions"], digest.model_lines([], [], []))
+
+    def test_the_digest_carries_the_week_lines_under_the_harness_lines(self) -> None:
+        rows = self.rows()
+
+        text = digest.compose(CFG, [], [], [], REQUIRED, NOW, stats_week=rows, merged_week=[])
+
+        self.assertIn("Harnesses and models, last 7 days:", text)
+        self.assertIn("  pi/opencode-go/glm-5.3-flash: 2 session(s), 0 merge(s), send-back 100%", text)
+        self.assertLess(text.index("Harnesses since yesterday:"), text.index("Harnesses and models, last 7 days:"))
