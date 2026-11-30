@@ -291,7 +291,7 @@ def compose(cfg: common.Config, cards: list, pulls: list, merged: list, required
             codeowners: tuple = (), stats: list | None = None, stats_all: list | None = None,
             scratch: list | None = None, releasing: str = "", train: tuple | None = None,
             lane_code: dict | None = None, stats_week: list | None = None,
-            merged_week: list | None = None) -> str:
+            merged_week: list | None = None, launches: dict | None = None) -> str:
     running = running or {}
     parked = parked or {}
     flight = in_flight(cfg, pulls, running, frozenset(parked))
@@ -307,9 +307,14 @@ def compose(cfg: common.Config, cards: list, pulls: list, merged: list, required
     held = stuck(cfg, pulls, required, now, running, frozenset(parked), requeued)
     # a worker run that failed by name — its setup, its push — before its session could end: the reason, by card
     dead = [(card, why) for card, why in sorted((died or {}).items()) if card not in running]
-    lines.append(f"Stuck ({len(held) + len(dead)}):" if held or dead else "Stuck: none")
+    # a launch that failed before its session started (#1061): an infra failure, not a run — it costs no round
+    failing = [(card, why) for card, why in sorted((launches or {}).items())
+               if card not in running and card not in parked]  # once parked for it, it is listed there
+    stuck_n = len(held) + len(dead) + len(failing)
+    lines.append(f"Stuck ({stuck_n}):" if stuck_n else "Stuck: none")
     lines += [f"  #{number} — {why}" for number, why in held]
     lines += [f"  card #{card} — worker died: {_short(why, WAIT_REASON + 40)}" for card, why in dead]
+    lines += [f"  card #{card} — launch failing: {_short(why, WAIT_REASON + 40)}" for card, why in failing]
     lines += scratch_lines(scratch or [])
     lines.append(f"Parked cards ({len(parked)}) — `scripts/lane.py unpark <card> --reason '...'` to unpark:" if parked
                  else "Parked cards: none")
@@ -347,7 +352,7 @@ def tick() -> None:
                       harness.session_stats(), harness.large_scratch(cfg),
                       release.status() if release.intent() else "", train_held(cfg), harness.lane_code(),
                       harness.session_stats((now - datetime.timedelta(days=7)).timestamp()),
-                      merged_week)
+                      merged_week, launches=harness.launch_info())
     latest = common.state_dir("digest") / "latest.md"
     try:
         latest.write_text(message + "\n", encoding="utf-8")

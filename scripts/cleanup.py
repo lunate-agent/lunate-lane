@@ -100,6 +100,8 @@ def _remove_card(cfg: common.Config, card: int) -> list[str]:
     path = common.state_dir("worktrees") / f"issue-{card}"
     if path.exists() or path.is_symlink():
         common.inside_state(path, "worktrees")
+    if path.is_dir() and not path.is_symlink():  # a dev server or test host a session left must not outlive it
+        removed += [f"process {p}" for p in harness.stop_processes_in(path)]
     if (path / ".git").exists():
         common.git(cfg.checkout, "worktree", "remove", str(path))
         removed.append(f"worktree {path}")
@@ -186,15 +188,29 @@ SECRET_KEPT = "parked for a secret — its worktree and branch are kept until it
 
 
 def tidy(cfg: common.Config, job: str, open_pulls, running: dict, dry_run: bool = False) -> None:
-    held = {}
+    """Remove finished cards, prune records, rotate logs, reap dead reviews. A worktree whose processes cannot be
+    stopped (harness.ProcessesError) is kept and named — in the log and the digest's "Kept by cleanup" — while
+    every other card and step still runs; then one ProcessesError names each one kept."""
+    held, stuck = {}, []
     parks = harness.parked_info()
     for card, pulls in finished(cfg, open_pulls, running).items():
         if (parks.get(card) or ("",))[0] == "secret":  # #798: removed 8 minutes after its secret park
             held[card] = SECRET_KEPT
             continue
-        with common.checkout_lock():  # the check and the removal, as one step on the shared .git
-            _tidy_card(cfg, job, card, pulls, held, dry_run)
-    _after_cards(cfg, job, open_pulls, held, dry_run)
+        try:
+            with common.checkout_lock():  # the check and the removal, as one step on the shared .git
+                _tidy_card(cfg, job, card, pulls, held, dry_run)
+        except harness.ProcessesError as exc:
+            held[card] = f"a process in its worktree could not be stopped: {exc}"
+            common.log(job, f"card #{card} is done but its worktree is kept — {exc}")
+            stuck.append(f"card #{card}")
+    try:
+        _after_cards(cfg, job, open_pulls, held, dry_run)
+    except harness.ProcessesError as exc:
+        common.log(job, f"FAILED reaping dead reviews — {exc}")
+        stuck.append(str(exc))
+    if stuck:
+        raise harness.ProcessesError("cleanup kept worktree(s) it could not empty of processes: " + "; ".join(stuck))
 
 
 def _tidy_card(cfg: common.Config, job: str, card: int, pulls: list, held: dict, dry_run: bool) -> None:

@@ -359,8 +359,12 @@ def run_review(cfg: common.Config, p: github.Pull) -> tuple[str, str, str]:
             raise ReviewError(f"the review session did not finish cleanly ({harness.describe_rc(outcome.rc)}){crashed}")
         return (*read_verdict(verdict_file, issue.get("body") or ""), model)
     finally:
-        remove_review_worktree(cfg, p.number)
-        harness.clear_review(p.number, driver)
+        try:
+            remove_review_worktree(cfg, p.number)
+        except harness.ProcessesError as exc:  # kept with its record: the reaper tries it again on a later tick
+            common.log(JOB, f"#{p.number}: the review worktree is kept — {exc}")
+        else:
+            harness.clear_review(p.number, driver)
 
 
 RELEASE_CHECK = ("this is a release pull request (a `release/<version>` branch or a `chore(release)` title): it may "
@@ -453,6 +457,9 @@ def remove_review_worktree(cfg: common.Config, pr: int) -> None:
 
 def _remove_review_worktree(cfg: common.Config, pr: int) -> None:
     worktree = common.inside_state(common.state_dir("reviews") / f"pr-{int(pr)}", "reviews")
+    if worktree.is_dir() and not worktree.is_symlink():
+        for stopped in harness.stop_processes_in(worktree):
+            common.log("review", f"stopped {stopped}, left working in the review worktree {worktree}")
     if (worktree / ".git").exists():
         try:
             common.git(cfg.checkout, "worktree", "remove", str(worktree))
@@ -473,9 +480,14 @@ def reap(cfg: common.Config, job: str) -> None:
 
 def tick(dry_run: bool = False) -> None:
     cfg = common.config()
-    failed = []
+    failed: list = []
+    kept: harness.ProcessesError | None = None
     if not dry_run:
-        reap(cfg, JOB)
+        try:
+            reap(cfg, JOB)
+        except harness.ProcessesError as exc:  # that review's worktree is kept; the due reviews still run
+            common.log(JOB, f"FAILED reaping dead reviews — {exc}")
+            kept = exc
     pulls = due(cfg)
     if not pulls:
         common.log(JOB, "nothing due for review")
@@ -491,7 +503,10 @@ def tick(dry_run: bool = False) -> None:
             common.log(JOB, f"#{p.number} FAILED — {exc}")
             failed.append(p.number)
     if failed:
-        raise LaneError("no review was posted for " + ", ".join(f"#{n}" for n in failed))
+        raise LaneError("no review was posted for " + ", ".join(f"#{n}" for n in failed)
+                        + (f"; and {kept}" if kept else ""))
+    if kept is not None:
+        raise kept
 
 
 def main() -> int:

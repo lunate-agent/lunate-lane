@@ -117,8 +117,13 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
      open pull request no longer counts toward WIP or holds its areas, the run that parked it says so once in a comment on the pull
      request (on the issue if there is none), and the digest lists it. A new commit resets the idle-run count (and
      lifts an idle park) but not the rework rounds or fix reworks. Every count is taken when the feeder launches a run, before
-     anything that can fail, so a run whose setup keeps failing (a held worktree, a closed issue, a broken
-     checkout) still reaches its cap and is parked on the next tick instead of relaunching forever. Use
+     anything that can fail — and handed back if the run fails before its session starts (#1061): a held worktree,
+     a failed fetch or a broken checkout is an infra failure, not a run or a rework round. Such a launch is logged
+     ("LAUNCH FAILED before the session started"), retried each tick, and in the digest as "launch failing:
+     <reason>" (and `lane.py status`) until a session starts. After 6 launch failures in a row (about an hour of
+     ticks) the card is parked as "launch failing: <reason>", with a comment: a parked card frees its WIP slot and
+     its area, so one broken setup does not hold up its whole area. A run that fails after its session
+     started is a death, and counts. Use
      `scripts/lane.py` rather than touching `<state>/attempts/` by hand:
 
          .venv/bin/python scripts/lane.py status 794                  # worker, idle runs, rework rounds, fix reworks, parked and why
@@ -184,7 +189,12 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
      directory (a merged one first has its merge commit's parent count logged — 1 is the squash the queue should
      make) — but only when nothing would be lost: no uncommitted or untracked change in the worktree, and every
      commit on the branch on an origin ref or a pull request's head as GitHub has it. Nothing is forced
-     (`git worktree remove`, the branch deleted only at the tip that was checked). A card that fails the check
+     (`git worktree remove`, the branch deleted only at the tip that was checked). Before any lane worktree goes —
+     a card's, a review's, a Lunate build's — every process whose working directory is inside it (a dev server, a
+     .NET test host a session left) is stopped: SIGTERM, then SIGKILL. One that survives, or a process list `lsof`
+     cannot read, keeps that worktree — named in the log and under "Kept by cleanup" (a review's keeps its record,
+     and is tried again next tick) — while the rest of the tick goes on: other cards are still tidied, launched and
+     reviewed, the release step still runs. Only that clean-up step fails, by name, at the end. A card that fails the check
      is kept, logged, and listed in the digest under "Kept by cleanup" for a person. Rerun records of pull requests no longer open are pruned. Logs over 5 MB are rotated (three generations kept), Pi event logs older than 14 days are deleted, and
      review sessions left by a killed review run are cleared. A cleanup that fails fails the tick by name, but only
      after the launches.
@@ -315,7 +325,8 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
    pull request with its state; what is stuck and why (a worker pull request that is red, conflicting or out of
    the merge queue for a real failure, "stuck in queue" after two infra re-enqueues at one head, any pull request
    open for more than a day, and a card whose last worker run failed by name before its session could end —
-   "worker died: <reason>", also in `lane.py status`); the parked cards and why; the umbrella cards, each with how
+   "worker died: <reason>", also in `lane.py status`, and a card whose launch keeps failing before any session
+   starts — "launch failing: <reason>"); the parked cards and why; the umbrella cards, each with how
    many linked cards (open blockers and open sub-issues) are still open; **Merge queue since yesterday**
    ("re-enqueued #n (infra)", "rework #n (queue conflict)", "rework #n (queue failure: <job>)", from
    `<state>/queue/events.jsonl`); and what merged since yesterday, with titles.

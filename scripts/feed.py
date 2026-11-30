@@ -320,8 +320,8 @@ def tick(dry_run: bool = False) -> None:
             continue
         harness.note_attempt(launch.card)  # before anything that can fail, as for rework rounds
         if launch.rework_pr:
-            # counted before anything that can fail — the worker's own setup included — so a rework that keeps
-            # failing early still reaches the cap and is parked, instead of relaunching every tick
+            # counted before anything that can fail; a launch that fails before its session starts is handed it back
+            # (harness.note_launch_failure, #1061): an infra failure is no rework round, and the digest names it
             harness.note_rework(launch.card, launch.rework_pr, review)
         pid = start(cfg, launch)
         common.log(JOB, f"started {what} (pid {pid})")
@@ -353,10 +353,17 @@ def tick(dry_run: bool = False) -> None:
                         + ("it is enqueued once approved after they close" if p.waits_on else
                            "it is reworked first, then reviewed and enqueued again" if p.decided_after else
                            "it is enqueued once the release has merged"))
-    # after the launches, so a cleanup that fails never holds work back — it still fails the tick, by name
-    cleanup.tidy(cfg, JOB, github.open_pulls(cfg), harness.running_workers(), dry_run)
+    # after the launches, so a cleanup that fails never holds work back — it still fails the tick, by name. One
+    # whose worktree could not be emptied of processes fails only that step: the release still runs, then it fails
+    kept: harness.ProcessesError | None = None
+    try:
+        cleanup.tidy(cfg, JOB, github.open_pulls(cfg), harness.running_workers(), dry_run)
+    except harness.ProcessesError as exc:
+        kept = exc
     if not dry_run:  # last: a release that is blocked fails the tick by name, after everything else ran
         release.tick(cfg, JOB)
+    if kept is not None:
+        raise kept
 
 
 def main() -> int:

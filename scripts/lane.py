@@ -84,6 +84,9 @@ def status(card: int) -> str:
             lines.append("  parked: no")
     if data["died"]:
         lines.append(f"  last run: worker died: {data['died']}")
+    if data["launch"]:
+        lines.append(f"  last launch: launch failing: {data['launch']} ({data['launch_failures']} of "
+                     f"{harness.LAUNCH_LIMIT} in a row; not counted as a run or a rework round)")
     return "\n".join(lines)
 
 

@@ -540,6 +540,7 @@ def drive(cfg: common.Config, number: int, rework_pr: int | None) -> int:
     session = dict(cfg=cfg, model=cfg.worker_model, worktree=worktree, scratch=scratch, log_path=session_log,
                    extra_env={"LANE_PR_FILE": str(pr_file)}, on_tick=open_early, branch=f"wt/issue-{number}",
                    on_start=lambda pgid, sid: harness.note_session(number, driver, pgid, sid), harness=use)
+    harness.note_launched(number)  # from here a failure is the run's own; before it, the launch's (#1061)
     try:
         outcome = harness.run_session(prompt=text, **session)
     except harness.HarnessError as exc:
@@ -755,6 +756,8 @@ PARK_ADVICE = {
     "person": "make the decision or supply what the reason names, on the card or the pull request",
     "ready": "the pull request is ready with auto-merge off; convert it to a draft and mark it ready again, and "
              "check that CI starts a run that sees it as ready",
+    "launch": "fix what the reason names on the lane host (another worktree holding the branch, a fetch that "
+              "fails), then unpark it",
 }
 
 
@@ -782,6 +785,22 @@ def park(cfg: common.Config, card: int, target: int, why: str, n: int = 0, detai
     parked.flag(cfg, card, target if target != card else None, job=f"worker-{card}")
 
 
+def park_launch(cfg: common.Config | None, card: int, rework_pr: int | None, n: int, job: str) -> None:
+    """Park a card whose launches failed `n` times in a row (#1061): a parked card frees its WIP slot and its area,
+    so one broken setup does not hold up its whole area. The digest reads "launch failing: <reason>"."""
+    try:
+        reason = harness.attempts(card)["launch"]
+        if not harness.park(card, "launch", reason):
+            return
+        common.log(job, f"parked after {n} launch failures in a row — launch failing: {reason}")
+        if cfg is not None:
+            target = rework_pr or rework_pr_of(cfg, card) or card
+            park(cfg, card, target, "launch", detail=f"{n} launches in a row failed before a session started — "
+                                                     f"launch failing: {reason}")
+    except LaneError as exc:
+        common.log(job, f"FAILED — the launch-failure park could not be completed: {exc}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--issue", type=int, required=True)
@@ -789,6 +808,7 @@ def main() -> int:
     args = parser.parse_args()
     job, pid = f"worker-{args.issue}", os.getpid()
     harness.exit_on_signals()
+    cfg = None
     try:
         cfg = common.config()
         live = harness.live_pid(args.issue)
@@ -806,6 +826,20 @@ def main() -> int:
         finally:
             harness.clear_worker(args.issue, pid)
     except LaneError as exc:
+        try:
+            # before its session started — another worktree holds the branch, a fetch failed — the launch failed,
+            # not the worker: its idle run and rework round are handed back, and the digest says why (#1061)
+            launch = harness.note_launch_failure(args.issue, str(exc))
+        except LaneError as also:
+            common.log(job, f"FAILED — {exc}")
+            common.log(job, f"FAILED — its failure could not be recorded: {also}")
+            return 1
+        if launch:
+            common.log(job, f"LAUNCH FAILED before the session started ({launch} in a row, cap: "
+                            f"{harness.LAUNCH_LIMIT}) — not counted as a run or a rework round: {exc}")
+            if launch >= harness.LAUNCH_LIMIT:
+                park_launch(cfg, args.issue, args.rework, launch, job)
+            return 1
         common.log(job, f"FAILED — {exc}")
         try:
             harness.note_death(args.issue, str(exc))
