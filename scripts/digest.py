@@ -219,24 +219,27 @@ def harness_lines(stats: list, stats_all: list, merged: list) -> list[str]:
 
 
 def model_lines(stats_week: list, stats_all: list, merged_week: list) -> list[str]:
-    """One line per harness **and model** over the last week: sessions, merges, send-back rate.
+    """One line per harness **and model** that **merged** something this week, and a count of the rest.
 
     The harness line above says what happened since yesterday; this one exists so a week of worker models can be
-    compared side by side. A merge counts for the pair of its card's last session, exactly as the harness line
-    counts it; the send-back rate is the sessions the reviewer's request for changes started, over the sessions
-    that pushed a commit. A row recorded before the model was logged is named `model unrecorded`, never dropped.
+    compared side by side. Only pairs with at least one merge get a line — a pair with sessions but nothing merged
+    is noise on a phone screen, so the digest says how many there were instead. A merge counts for the pair of its
+    card's last session, exactly as the harness line counts it; the send-back rate is the sessions the reviewer's
+    request for changes started, over the sessions that pushed a commit. A row recorded before the model was
+    logged is named `model unrecorded`, never dropped.
     """
     last_pair = {}
     for row in sorted(stats_all, key=lambda r: r.get("at") or 0):
         last_pair[row.get("card")] = (row.get("harness"), row.get("model"))
     merged_cards = [ref.get("number") for m in merged_week for ref in (m.get("closingIssuesReferences") or [])[:1]]
-    pairs = sorted({(r.get("harness"), r.get("model")) for r in stats_week}
-                   | {last_pair[c] for c in merged_cards if c in last_pair},
-                   key=lambda pair: (pair[0] != "pi", str(pair[1])))
+    pairs = ({(r.get("harness"), r.get("model")) for r in stats_week}
+             | {last_pair[c] for c in merged_cards if c in last_pair})
     if not pairs:
         return ["Harnesses and models, last 7 days: no sessions"]
+    merged_pairs = sorted({last_pair[c] for c in merged_cards if c in last_pair},
+                          key=lambda pair: (pair[0] != "pi", str(pair[1])))
     lines = ["Harnesses and models, last 7 days:"]
-    for harness_name, model in pairs:
+    for harness_name, model in merged_pairs:
         rows = [r for r in stats_week if (r.get("harness"), r.get("model")) == (harness_name, model)]
         merges = [c for c in merged_cards if last_pair.get(c) == (harness_name, model)]
         pushed = sum(1 for r in rows if r.get("new_commit"))
@@ -244,6 +247,9 @@ def model_lines(stats_week: list, stats_all: list, merged_week: list) -> list[st
         rate = f"{sendbacks / pushed:.0%}" if pushed else "–"
         lines.append(f"  {harness_name}/{model or 'model unrecorded'}: {len(rows)} session(s), "
                      f"{len(merges)} merge(s), send-back {rate}")
+    others = pairs - set(merged_pairs)
+    if others:
+        lines.append(f"  {len(others)} other pair(s), no merges")
     return lines
 
 
@@ -318,8 +324,7 @@ def compose(cfg: common.Config, cards: list, pulls: list, merged: list, required
                  else "Kept by cleanup: none")
     lines += [f"  card #{number} — {kept[number]}" for number in sorted(kept)]
     lines += harness_lines(stats or [], stats_all if stats_all is not None else (stats or []), merged)
-    lines += model_lines(stats_week or [], stats_all if stats_all is not None else (stats or []),
-                         merged_week or [])
+    lines += model_lines(stats_week or [], stats_all or stats_week or [], merged_week or [])
     lines.append(f"Merged since yesterday ({len(merged)}):" if merged else "Merged since yesterday: none")
     lines += [f"  #{m['number']} {str(m.get('title') or '')[:60]}" for m in merged]
     return "\n".join(lines)
