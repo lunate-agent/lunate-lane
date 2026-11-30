@@ -14,7 +14,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from scripts import cleanup, common, github, harness, review, worker  # noqa: E402
+from scripts import cleanup, common, github, harness, open_pr, review, worker  # noqa: E402
 from scripts.common import GhError  # noqa: E402
 from tests.helpers import TempState, git, origin_and_clone, pull  # noqa: E402
 
@@ -94,6 +94,111 @@ class FinishedCardTests(unittest.TestCase):
         cleanup.tidy(self.cfg, "feed", [], {})
         self.assertFalse(path.exists())
         self.assertEqual(cleanup.read_held(), {})
+
+    def spawn(self, cwd, ignore_term=False):
+        """A stand-in for what a session leaves running — a dev server, a .NET test host — working in `cwd`."""
+        code = ("import signal, time\n" + ("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_term else "")
+                + "print('up', flush=True)\ntime.sleep(300)")
+        proc = subprocess.Popen([sys.executable, "-c", code], cwd=str(cwd), stdout=subprocess.PIPE, text=True,
+                                start_new_session=True)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        self.assertEqual(proc.stdout.readline().strip(), "up")
+        return proc
+
+    def test_972s_shape_processes_working_in_a_finished_cards_worktree_are_stopped_before_it_goes(self) -> None:
+        """A node process from issue-972's worktree sat at 100% CPU for a week and .NET test servers from
+        issue-850/741/781/817 sat idle for two: removing a worktree now first stops every process working in it."""
+        path = self.card(972)
+        (path / "src" / "server").mkdir(parents=True)
+        at_root, deep, stubborn = self.spawn(path), self.spawn(path / "src" / "server"), self.spawn(path, True)
+        neighbour = self.card(973)  # issue-973 is still open: its processes, and one in a look-alike path, stay
+        alike = self.state.root / "elsewhere" / "issue-972x"
+        alike.mkdir(parents=True)
+        kept = [self.spawn(neighbour), self.spawn(alike), self.spawn(self.clone)]
+        self.states = {972: [(980, "MERGED")], 973: [(981, "OPEN")]}
+        real = harness.stop_processes_in
+        with mock.patch.object(harness, "stop_processes_in", side_effect=lambda p: real(p, grace=1.0)):
+            cleanup.tidy(self.cfg, "feed", [pull(981, 973)], {})
+        for proc in (at_root, deep, stubborn):
+            self.assertIsNotNone(proc.wait(timeout=10), "stopped — the one that ignores SIGTERM by SIGKILL")
+        self.assertEqual(stubborn.returncode, -9)
+        self.assertFalse(path.exists())
+        for proc in kept:
+            self.assertIsNone(proc.poll(), "a process working anywhere else is left alone")
+        log = (self.cfg.state / "logs" / "feed.log").read_text()
+        self.assertIn(f"pid {deep.pid}", log)
+
+    def test_a_worktree_it_cannot_empty_is_kept_by_name_and_every_other_card_still_goes(self) -> None:
+        """lsof cannot read one card's processes: that worktree stays (never removed from under a process it
+        could not see), the digest lists it under "Kept by cleanup", the other finished card is still removed and
+        the steps after the cards still run — then the step fails, naming the card."""
+        blind, fine = self.card(850), self.card(741)
+        proc = self.spawn(blind)
+        self.states = {850: [(856, "MERGED")], 741: [(745, "MERGED")]}
+        big = common.state_dir("logs") / "worker-9.log"
+        big.write_bytes(b"x" * (cleanup.LOG_LIMIT + 1))
+        failed = subprocess.CompletedProcess([], 1, stdout="", stderr="lsof: no permission")
+        real_in = harness.processes_in
+
+        def processes_in(path):
+            if path.name == "issue-850":
+                with mock.patch.object(harness.subprocess, "run", return_value=failed):
+                    return real_in(path)
+            return real_in(path)
+
+        with mock.patch.object(harness, "processes_in", side_effect=processes_in):
+            with self.assertRaises(harness.ProcessesError) as caught:
+                cleanup.tidy(self.cfg, "feed", [], {})
+        self.assertIn("card #850", str(caught.exception))
+        self.assertTrue((blind / ".git").exists(), "never removed from under a process it could not see")
+        self.assertIsNone(proc.poll())
+        self.assertFalse(fine.exists(), "the other finished card is still removed")
+        self.assertTrue((self.cfg.state / "logs" / "worker-9.log.1").exists(), "the later steps still ran")
+        self.assertIn("lsof failed (1) listing the processes in", cleanup.read_held()[850])
+        self.assertNotIn(741, cleanup.read_held())
+        self.assertIn("card #850 is done but its worktree is kept — lsof failed", self.log())
+
+    def log(self):
+        return (self.cfg.state / "logs" / "feed.log").read_text()
+
+    def test_a_process_that_survives_sigkill_is_named_and_its_worktree_kept(self) -> None:
+        path = self.card(781)
+        proc = self.spawn(path)
+        self.states = {781: [(790, "MERGED")]}
+        with mock.patch.object(harness, "_running", return_value=True), mock.patch.object(os, "kill"), \
+                mock.patch.object(harness, "stop_processes_in",
+                                  side_effect=lambda p, real=harness.stop_processes_in: real(p, grace=0.2)):
+            with self.assertRaises(harness.ProcessesError):
+                cleanup.tidy(self.cfg, "feed", [], {})
+        self.assertTrue((path / ".git").exists())
+        self.assertIn(f"survived SIGKILL: pid {proc.pid}", cleanup.read_held()[781])
+
+    def test_the_feeder_still_launches_and_releases_when_cleanup_keeps_a_worktree(self) -> None:
+        from scripts import cards, feed, release
+        launch = cards.Launch(817, None, frozenset(), "")
+        order = []
+        with mock.patch.object(feed, "check_lane_code"), mock.patch.object(open_pr, "sweep_secret_dir", return_value=0), \
+                mock.patch.object(harness, "lifted_by_hand", return_value=[]), \
+                mock.patch.object(feed, "decide_all", return_value=([launch], [], [], [], [], [], [])), \
+                mock.patch.object(github, "closed_card", return_value=None), \
+                mock.patch.object(feed, "start", side_effect=lambda cfg, l: order.append("launch") or 4242), \
+                mock.patch.object(github, "open_pulls", return_value=[]), \
+                mock.patch.object(cleanup, "tidy", side_effect=harness.ProcessesError("card #850: lsof failed")), \
+                mock.patch.object(release, "tick", side_effect=lambda cfg, job: order.append("release")):
+            self.assertEqual(feed.main(), 1, "the tick fails, by name")
+        self.assertEqual(order, ["launch", "release"])
+        self.assertIn("FAILED — card #850: lsof failed", self.log())
+
+    def test_a_review_worktree_is_emptied_of_processes_before_it_is_removed(self) -> None:
+        worktree = common.state_dir("reviews") / "pr-741"
+        git(self.clone, "worktree", "add", "-q", "--detach", str(worktree), "origin/main")
+        proc = self.spawn(worktree)
+        review.remove_review_worktree(self.cfg, 741)
+        self.assertIsNotNone(proc.wait(timeout=15))
+        self.assertFalse(worktree.exists())
+        self.assertIn(f"stopped pid {proc.pid}", (self.cfg.state / "logs" / "review.log").read_text())
 
     def test_a_dirty_or_untracked_worktree_is_kept_and_flagged(self) -> None:
         """Review of #17, item 4."""
@@ -271,6 +376,35 @@ class ReviewReapTests(unittest.TestCase):
         self.assertNotIn("pr-77", git(self.clone, "worktree", "list"))
         self.assertEqual(list((self.cfg.state / "reviewing").iterdir()), [])
         self.assertIn("cleared the review of #77", (self.cfg.state / "logs" / "review.log").read_text())
+
+    def test_a_dead_review_whose_worktree_cannot_be_emptied_is_kept_and_the_reviews_due_still_run(self) -> None:
+        """Two dead review runs: #850's worktree has a process lsof cannot see, #817's does not. #817 is cleared,
+        #850 keeps its worktree and record (tried again next tick), and the review due now is still posted."""
+        for pr in (850, 817):
+            git(self.clone, "worktree", "add", "-q", "--detach", str(common.state_dir("reviews") / f"pr-{pr}"),
+                "origin/main")
+            harness.record_review(pr, 999999, common.state_dir("reviews") / f"pr-{pr}")
+        real_stop = harness.stop_processes_in
+
+        def stop(path, **kw):
+            if path.name == "pr-850":
+                raise harness.ProcessesError(f"lsof failed (1) listing the processes in {path}: no permission")
+            return real_stop(path, **kw)
+
+        posted = []
+        due = pull(900, 9)
+        with mock.patch.object(harness, "stop_processes_in", side_effect=stop), \
+                mock.patch.object(review, "due", return_value=[due]), \
+                mock.patch.object(review, "run_review", return_value=("APPROVE", "ok", "m")), \
+                mock.patch.object(review, "post", side_effect=lambda cfg, p, *a: posted.append(p.number) or True):
+            self.assertEqual(review.main(), 1, "the reap step fails, by name")
+        self.assertEqual(posted, [900], "the review due was still posted")
+        self.assertTrue((common.state_dir("reviews") / "pr-850").exists())
+        self.assertFalse((common.state_dir("reviews") / "pr-817").exists())
+        self.assertEqual(sorted(p.name for p in (self.cfg.state / "reviewing").iterdir()), ["850.json"])
+        log = (self.cfg.state / "logs" / "review.log").read_text()
+        self.assertIn("review worktree(s) kept, cleared 1 other(s): #850: lsof failed", log)
+        self.assertIn("#900 reviewed at", log)
 
     def test_a_live_review_run_is_left_alone(self) -> None:
         worktree = common.state_dir("reviews") / "pr-78"

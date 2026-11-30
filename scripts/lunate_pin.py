@@ -66,6 +66,8 @@ def write_pin(config_path: pathlib.Path, binary: str, sha: str, digest: str) -> 
 def drop_source(cfg: common.Config, src: pathlib.Path) -> None:
     """Remove the build's own detached worktree: its directory (inside the state dir, full of build output git would
     refuse to remove without forcing), then git's record of it."""
+    if src.is_dir() and not src.is_symlink():
+        harness.stop_processes_in(common.inside_state(src, "tools"))
     if src.exists():
         shutil.rmtree(common.inside_state(src, "tools"), ignore_errors=True)
     common.git(cfg.checkout, "worktree", "prune")

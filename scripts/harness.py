@@ -657,6 +657,92 @@ def _command(pid: int) -> str | None:
     return done.stdout.strip()
 
 
+# --- processes left in a worktree: a session's dev server, test host or watcher can outlive it — a node process
+#     from issue-972 at 100% CPU for a week, .NET test servers from issue-850/741/781/817 idle for two. Before the
+#     lane removes a worktree it stops every process whose working directory is inside it.
+
+class ProcessesError(StateError):
+    """The processes working in a worktree could not be listed or stopped: that worktree is kept, and only the
+    clean-up step that wanted it gone fails — the rest of the tick goes on."""
+
+
+def processes_in(path: pathlib.Path) -> dict:
+    """pid -> working directory, for every process (but this one) whose working directory is `path` or under it.
+    `lsof` that cannot be run or fails says so: an unreadable process list is never "nothing there"."""
+    root = os.path.realpath(path)
+    try:
+        done = subprocess.run(["lsof", "-w", "-n", "-P", "-d", "cwd", "-Fpn"], capture_output=True, text=True,
+                              timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ProcessesError(f"lsof could not be run to find the processes in {path} "
+                             f"({exc.__class__.__name__})") from exc
+    # lsof exits 1 when one search item found nothing; with none given, only an empty listing means it failed
+    if done.returncode not in (0, 1) or not done.stdout.strip():
+        raise ProcessesError(f"lsof failed ({done.returncode}) listing the processes in {path}: "
+                             f"{done.stderr.strip()[:120]}")
+    found, pid = {}, None
+    for line in done.stdout.splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:])
+        elif line.startswith("n") and pid is not None and pid != os.getpid():
+            cwd = os.path.realpath(line[1:])
+            if cwd == root or cwd.startswith(root.rstrip("/") + "/"):
+                found[pid] = cwd
+    return found
+
+
+def stop_processes_in(path: pathlib.Path, grace: float = 5.0) -> list[str]:
+    """Stop every process working inside `path`: SIGTERM, then SIGKILL after `grace` seconds. Returns each one
+    stopped as "pid <n> (<command>)". One that survives SIGKILL or cannot be signalled raises — the worktree is
+    then kept, not removed from under it."""
+    found = processes_in(path)
+    if not found:
+        return []
+    names = {pid: (_command(pid) or "?")[:80] for pid in found}
+    alive = set(found)
+    try:
+        for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, grace)):
+            for pid in sorted(alive):
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    alive.discard(pid)
+            deadline = time.monotonic() + wait
+            while alive and time.monotonic() < deadline:
+                alive = {pid for pid in alive if _running(pid)}
+                if alive:
+                    time.sleep(0.1)
+            if not alive:
+                break
+    except PermissionError as exc:
+        raise ProcessesError(f"a process working in {path} could not be signalled: {exc}") from exc
+    if alive:
+        raise ProcessesError(f"process(es) working in {path} survived SIGKILL: "
+                         + ", ".join(f"pid {pid} ({names[pid]})" for pid in sorted(alive)))
+    return [f"pid {pid} ({names[pid]})" for pid in sorted(found)]
+
+
+def _running(pid: int) -> bool:
+    """The pid still runs (a zombie our own child left does not count: it has stopped, it is only unreaped)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        reaped, _ = os.waitpid(pid, os.WNOHANG)
+        if reaped:
+            return False
+    except ChildProcessError:
+        pass
+    try:
+        done = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise StateError(f"ps could not be run to check pid {pid} ({exc.__class__.__name__})") from exc
+    return bool(done.stdout.strip()) and not done.stdout.strip().startswith("Z")
+
+
 def reap_session(card: int, session: tuple | None, grace: float = 10.0) -> bool:
     """Kill the Pi session a dead driver left behind. `session` is the recorded (process group, session id); only
     a group whose leader still runs with exactly that session id is touched — a recycled pid, or another session
@@ -814,8 +900,10 @@ def review_alive(pid: int) -> bool:
 
 def reap_reviews(remove_worktree: Callable[[int], None]) -> list[int]:
     """Clear every review whose driver is dead: kill the session it left (only that exact session id), remove its
-    worktree, drop the record. Returns the pull requests cleared. An unreadable record raises."""
-    cleared = []
+    worktree, drop the record. Returns the pull requests cleared. An unreadable record raises. A worktree whose
+    processes cannot be stopped is kept with its record (tried again next tick) and the others are still cleared;
+    then a ProcessesError names each one kept."""
+    cleared, kept = [], []
     for path in _listing(common.state_dir("reviewing")):
         try:
             data = json.loads(path.read_text())
@@ -830,12 +918,18 @@ def reap_reviews(remove_worktree: Callable[[int], None]) -> list[int]:
             raise StateError(f"the review record {path} names {worktree}, not {expected} — a forged record; "
                              "nothing was touched")
         reap_session(pr, (int(pgid), str(session_id)) if pgid and session_id else None)
-        remove_worktree(pr)
+        try:
+            remove_worktree(pr)
+        except ProcessesError as exc:
+            kept.append(f"#{pr}: {exc}")
+            continue
         try:
             path.unlink(missing_ok=True)
         except OSError as exc:
             raise StateError(f"the review record {path} could not be removed: {exc}") from exc
         cleared.append(pr)
+    if kept:
+        raise ProcessesError(f"review worktree(s) kept, cleared {len(cleared)} other(s): " + "; ".join(kept))
     return cleared
 
 
@@ -978,7 +1072,7 @@ def _attempts(card: int) -> pathlib.Path:
 def _read_attempts(path: pathlib.Path) -> dict:
     if not path.exists():
         return {"idle_runs": 0, "parked": False, "reason": "", "detail": "", "reworks": {}, "fixes": {}, "died": "",
-                "fallback": "", "no_ask": 0}
+                "fallback": "", "no_ask": 0, "charged": {}, "launch": "", "launch_failures": 0}
     try:
         data = json.loads(path.read_text())
         return {"idle_runs": int(data["idle_runs"]), "parked": bool(data["parked"]),
@@ -986,14 +1080,25 @@ def _read_attempts(path: pathlib.Path) -> dict:
                 "reworks": {str(int(k)): int(v) for k, v in (data.get("reworks") or {}).items()},
                 "fixes": {str(int(k)): int(v) for k, v in (data.get("fixes") or {}).items()},
                 "died": str(data.get("died") or ""), "fallback": str(data.get("fallback") or ""),
-                "no_ask": int(data.get("no_ask") or 0)}
+                "no_ask": int(data.get("no_ask") or 0), "charged": _charged(data.get("charged")),
+                "launch": str(data.get("launch") or ""), "launch_failures": int(data.get("launch_failures") or 0)}
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise StateError(f"the attempts record {path} could not be read: {exc}") from exc
 
 
+def _charged(raw) -> dict:
+    """What the launch in flight was charged (note_attempt, note_rework), until its session starts: {} or
+    {"idle": bool, "kind": "reworks"|"fixes"|"", "pr": int, "no_ask": int}."""
+    if not raw:
+        return {}
+    return {"idle": bool(raw.get("idle")), "kind": str(raw.get("kind") or ""), "pr": int(raw.get("pr") or 0),
+            "no_ask": int(raw.get("no_ask") or 0)}
+
+
 def _write_attempts(path: pathlib.Path, data: dict) -> None:
     if not data["idle_runs"] and not data["parked"] and not data["reworks"] and not data.get("fixes") \
-            and not data["died"] and not data.get("fallback") and not data.get("no_ask"):
+            and not data["died"] and not data.get("fallback") and not data.get("no_ask") \
+            and not data.get("charged") and not data.get("launch") and not data.get("launch_failures"):
         try:
             path.unlink(missing_ok=True)
         except OSError as exc:
@@ -1014,6 +1119,7 @@ def note_attempt(card: int) -> int:
     path = _attempts(card)
     data = _read_attempts(path)
     data["idle_runs"] += 1
+    data["charged"] = {"idle": True, "kind": "", "pr": 0, "no_ask": 0}  # refunded if the launch fails (#1061)
     _write_attempts(path, data)
     return data["idle_runs"]
 
@@ -1062,8 +1168,9 @@ def note_rework(card: int, pr: int, review: bool = True) -> int:
     `note_no_ask`: the run it starts sets it again if it ends the same way."""
     path = _attempts(card)
     data = _read_attempts(path)
-    data["no_ask"] = 0
     kind = "reworks" if review else "fixes"
+    data["charged"] = {**(data["charged"] or {"idle": False}), "kind": kind, "pr": int(pr), "no_ask": data["no_ask"]}
+    data["no_ask"] = 0
     data[kind][str(int(pr))] = data[kind].get(str(int(pr)), 0) + 1
     _write_attempts(path, data)
     return data[kind][str(int(pr))]
@@ -1078,6 +1185,59 @@ def fix_rounds(card: int, pr: int) -> int:
 
 
 DIED_LIMIT = 160
+
+
+# --- launches (#1061): a run that fails before its session starts — its worktree cannot be cut because another
+#     worktree holds the branch, a fetch fails, the brief cannot be read — is an infra failure, not a worker run.
+#     The idle run and the rework round the feeder charged before starting it are handed back, and the reason is
+#     kept for the digest's "launch failing: <reason>" until a session starts. The feeder tries it again each tick;
+#     after LAUNCH_LIMIT failures in a row (an hour of ticks) the card is parked as "launch failing: <reason>", so
+#     one broken setup frees its WIP slot and its area instead of blocking the whole area.
+
+LAUNCH_LIMIT = 6
+
+def note_launched(card: int) -> None:
+    """The run's session is about to start: what was charged for it stays spent, and a launch failure is over."""
+    path = _attempts(card)
+    data = _read_attempts(path)
+    if data["charged"] or data["launch"] or data["launch_failures"]:
+        data["charged"], data["launch"], data["launch_failures"] = {}, "", 0
+        _write_attempts(path, data)
+
+
+def note_launch_failure(card: int, reason: str) -> int:
+    """A run failed by name. If its session never started (what was charged for it is still pending), it is a
+    launch failure: the charge is handed back — the idle run, the rework round or fix, a pending no-ask — the
+    first line of why is kept, and the failures in a row are counted. Returns that count (this one included), or 0
+    when the session ran and it is a death."""
+    path = _attempts(card)
+    data = _read_attempts(path)
+    charged = data["charged"]
+    if not charged:
+        return 0
+    if charged["idle"]:
+        data["idle_runs"] = max(0, data["idle_runs"] - 1)
+    if charged["kind"] and charged["pr"]:
+        counts, pr = data[charged["kind"]], str(charged["pr"])
+        counts[pr] = counts.get(pr, 0) - 1
+        if counts[pr] <= 0:
+            del counts[pr]
+        data["no_ask"] = charged["no_ask"]
+    first = next((line.strip() for line in str(reason).splitlines() if line.strip()), "no reason given")
+    data["charged"], data["launch"] = {}, first[:DIED_LIMIT]
+    data["launch_failures"] += 1
+    _write_attempts(path, data)
+    return data["launch_failures"]
+
+
+def launch_info() -> dict:
+    """card -> why its last launch failed before a session started, for every card whose last launch did."""
+    found = {}
+    for path in _listing(common.state_dir("attempts")):
+        data = _read_attempts(path)
+        if data["launch"]:
+            found[int(path.stem)] = data["launch"]
+    return found
 
 
 def note_death(card: int, reason: str) -> None:
@@ -1101,8 +1261,8 @@ def died_info() -> dict:
 
 
 def park(card: int, reason: str, detail: str = "") -> bool:
-    """Park the card for `reason` ('idle', 'reworks', 'fixes', 'secret', 'person', 'ready'), with the words a person
-    reads in the digest (`detail`, for 'person' and 'ready'). Returns whether it was parked just now."""
+    """Park the card for `reason` ('idle', 'reworks', 'fixes', 'secret', 'person', 'ready', 'launch'), with the words
+    a person reads in the digest (`detail`, for 'person', 'ready' and 'launch'). Returns whether it was parked just now."""
     path = _attempts(card)
     data = _read_attempts(path)
     if data["parked"]:
@@ -1260,7 +1420,7 @@ def lane_code() -> dict:
 PARKED_WHY = {"idle": "runs with no new commit", "reworks": "rework rounds used up",
               "fixes": "fix reworks used up",
               "secret": "secret-shaped text in a push", "person": "needs a person",
-              "ready": "CI never ran it as ready", "manual": "parked by hand"}
+              "ready": "CI never ran it as ready", "manual": "parked by hand", "launch": "launch failing"}
 
 
 def parked_line(why) -> str:

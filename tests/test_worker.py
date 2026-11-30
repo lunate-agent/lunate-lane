@@ -841,13 +841,37 @@ class DriveTests(DriveCase):
         self.assertEqual(harness.rework_rounds(3, 77), 0, "drive counts nothing: the feeder or main already did")
         self.assertIn("#77 is a draft again", (self.cfg.state / "logs" / "worker-3.log").read_text())
 
-    def test_a_hand_started_rework_counts_its_round_before_anything_can_fail(self) -> None:
-        """Review of #17, item 5: the worktree cannot even be cut, and the round is counted all the same."""
+    def test_a_hand_started_rework_whose_worktree_cannot_be_cut_spends_no_round(self) -> None:
+        """#1061: counted before anything can fail (review of #17, item 5), and handed back when the launch fails
+        before its session starts — an infra failure is no rework round."""
         with mock.patch.object(sys, "argv", ["worker.py", "--issue", "3", "--rework", "77"]), \
                 mock.patch.object(harness, "live_pid", return_value=None), \
                 mock.patch.object(worker, "prepare_worktree", side_effect=GitError("merge --ff-only failed (128)")):
             self.assertEqual(worker.main(), 1)
-        self.assertEqual(harness.rework_rounds(3, 77), 1)
+        self.assertEqual((harness.rework_rounds(3, 77), harness.idle_runs(3)), (0, 0))
+        self.assertEqual(harness.launch_info(), {3: "merge --ff-only failed (128)"})
+
+    def test_1061s_shape_a_foreign_worktree_holding_the_branch_never_spends_the_rework_budget(self) -> None:
+        """Real git: another worktree has `wt/issue-1061` checked out, so each rework launch fails in setup. Before,
+        three such launches parked the card for "rework rounds used up"; now they spend nothing."""
+        self.push_branch("wt/issue-1061", "a.cs")
+        foreign = self.state.root / "old-lane-worktrees" / "1061"
+        git(self.clone, "worktree", "add", "-q", str(foreign), "wt/issue-1061")
+        harness.note_rework(1061, 1070)  # one real round ran earlier
+        harness.note_no_ask(1061, 1070)
+        for _ in range(harness.REWORK_LIMIT + 1):
+            with mock.patch.object(sys, "argv", ["worker.py", "--issue", "1061", "--rework", "1070"]), \
+                    mock.patch.object(harness, "live_pid", return_value=None), \
+                    mock.patch.object(dispatch_card, "card", return_value={"labels": []}):
+                self.assertEqual(worker.main(), 1)
+            self.assertEqual(harness.rework_rounds(1061, 1070), 1, "only the round that ran")
+        self.assertEqual(harness.idle_runs(1061), 0)
+        self.assertTrue(harness.no_ask_on(1061, 1070), "a pending no-ask outlives a launch that never ran")
+        self.assertIn("'wt/issue-1061' is already checked out in the worktree", harness.launch_info()[1061])
+        harness.note_attempt(1061)
+        harness.note_launched(1061)  # a session starts: the launch is no longer failing, and its charge stays spent
+        self.assertEqual((harness.launch_info(), harness.idle_runs(1061)), ({}, 1))
+        self.assertFalse(harness.note_launch_failure(1061, "a failure after the session started"))
 
     def test_a_rework_that_keeps_adding_nothing_is_parked_on_its_pull_request(self) -> None:
         sha = self.push_branch("wt/issue-3", "first.cs")
@@ -869,12 +893,13 @@ class DriveTests(DriveCase):
         harness.note_attempt(3)
         self.assertEqual(harness.note_run(3, False), (3, True))
 
-    def test_a_hand_started_new_card_counts_its_attempt_before_anything_can_fail(self) -> None:
+    def test_a_hand_started_new_card_whose_worktree_cannot_be_cut_is_no_idle_run(self) -> None:
         with mock.patch.object(sys, "argv", ["worker.py", "--issue", "3"]), \
                 mock.patch.object(harness, "live_pid", return_value=None), \
                 mock.patch.object(worker, "prepare_worktree", side_effect=GitError("worktree add failed (128)")):
             self.assertEqual(worker.main(), 1)
-        self.assertEqual(harness.idle_runs(3), 1)
+        self.assertEqual((harness.idle_runs(3), harness.died_info()), (0, {}))
+        self.assertEqual(harness.launch_info(), {3: "worktree add failed (128)"})
 
     def test_the_session_group_is_recorded_for_clean_up(self) -> None:
         harness.record_worker(3, os.getpid(), frozenset(), None)
@@ -1050,10 +1075,15 @@ class ReleaseBriefTests(unittest.TestCase):
 
 
 class DeathRecordTests(RepoCase):
+    @staticmethod
+    def dies_after_launch(cfg, number, rework_pr):
+        harness.note_launched(number)  # its session started
+        raise worker.WorktreeError("hint: Diverging branches\nhint:")
+
     def test_a_run_that_fails_by_name_records_why_for_the_digest(self) -> None:
         with mock.patch.object(harness, "live_pid", return_value=None), \
                 mock.patch.object(dispatch_card, "card", return_value={"labels": []}), \
-                mock.patch.object(worker, "drive", side_effect=worker.WorktreeError("hint: Diverging branches\nhint:")), \
+                mock.patch.object(worker, "drive", side_effect=self.dies_after_launch), \
                 mock.patch("sys.argv", ["worker.py", "--issue", "817", "--rework", "819"]):
             self.assertEqual(worker.main(), 1)
         self.assertEqual(harness.died_info(), {817: "hint: Diverging branches"})

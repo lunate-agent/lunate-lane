@@ -281,13 +281,17 @@ class DeathParksTests(Case):
 
         launched = []
 
+        def dies(cfg, number, rework_pr):  # its session started, then the run failed by name
+            harness.note_launched(number)
+            raise worker.WorktreeError("worktree in the way")
+
         def start(cfg, launch):  # the feeder's own record, then the real worker, whose run dies by name
             launched.append(launch.card)
             harness.record_worker(launch.card, os.getpid(), launch.areas, launch.rework_pr)
             # this process stands in for the launched `worker.py --issue <n>` the feeder recorded
             with mock.patch.object(sys, "argv", ["worker.py", "--issue", str(launch.card)]), \
                     mock.patch.object(harness, "worker_alive", side_effect=lambda pid, c: pid == os.getpid()), \
-                    mock.patch.object(worker, "drive", side_effect=worker.WorktreeError("worktree in the way")):
+                    mock.patch.object(worker, "drive", side_effect=dies):
                 self.assertEqual(worker.main(), 1)
             return os.getpid()
 
@@ -315,6 +319,78 @@ class DeathParksTests(Case):
                               digest.datetime.datetime.now(digest.datetime.timezone.utc), harness.parked_info(),
                               died=harness.died_info(), flag_errors=parked.errors())
         self.assertIn("  parked #817: runs with no new commit https://github.com/lunate-agent/lunate/issues/817", text)
+
+    def test_1061s_shape_a_launch_that_fails_before_its_session_is_retried_uncounted_then_parked(self) -> None:
+        """#1061, 2026-11-29: every launch died with "'wt/issue-1061' is already checked out" — a foreign worktree
+        held the branch — before any session started, and each was counted, so the card was parked after three
+        "rounds" that never ran. A launch failure is infra: never an idle run, logged, in the digest by its reason —
+        and after LAUNCH_LIMIT in a row (an hour of ticks) the card is parked for it, which frees its area."""
+        import os
+        from scripts import dispatch_card
+
+        launched = []
+        why = ("'wt/issue-1061' is already checked out in the worktree /Users/x/dev/lunate/.worktrees/1061; "
+               "remove that worktree")
+
+        def start(cfg, launch):
+            launched.append(launch.card)
+            if launch.card != 1061:  # the other card of the area starts and runs: nothing to drive here
+                return 4242
+            harness.record_worker(launch.card, os.getpid(), launch.areas, launch.rework_pr)
+            with mock.patch.object(sys, "argv", ["worker.py", "--issue", str(launch.card)]), \
+                    mock.patch.object(harness, "worker_alive", side_effect=lambda pid, c: pid == os.getpid()), \
+                    mock.patch.object(worker, "prepare_worktree", side_effect=worker.WorktreeError(why)):
+                self.assertEqual(worker.main(), 1)
+            harness.clear_worker(launch.card, os.getpid())
+            return os.getpid()
+
+        def digest_now():
+            return digest.compose(self.cfg, [card(1061, "area/cli")], [], [], REQUIRED,
+                                  digest.datetime.datetime.now(digest.datetime.timezone.utc), harness.parked_info(),
+                                  launches=harness.launch_info())
+
+        comments = []
+        cards_now = [card(1061, "area/cli", created="2026-11-01T00:00:00Z"),
+                     card(1062, "area/cli", created="2026-11-02T00:00:00Z")]
+        with mock.patch.object(github, "milestone_cards", return_value=cards_now), \
+                mock.patch.object(github, "open_pulls", return_value=[]), \
+                mock.patch.object(harness, "running_workers", return_value={}), \
+                mock.patch.object(github, "required_checks", return_value=REQUIRED), \
+                mock.patch.object(dispatch_card, "card", return_value={"labels": [{"name": "area/cli"}]}), \
+                mock.patch.object(feed, "start", side_effect=start), mock.patch.object(feed.cleanup, "tidy"), \
+                mock.patch.object(open_pr, "comment", side_effect=lambda n, body: comments.append((n, body))):
+            for n in range(1, harness.LAUNCH_LIMIT):
+                self.assertEqual(feed.main(), 0)
+                self.assertEqual(harness.idle_runs(1061), 0, "a launch that never reached a session is no run")
+                self.assertEqual(harness.parked_cards(), frozenset(), f"{n} failure(s) in a row: retried")
+                self.assertIn(f"card #1061 — launch failing: 'wt/issue-1061' is already checked out", digest_now())
+            self.assertEqual(launched, [1061] * (harness.LAUNCH_LIMIT - 1), "1062 waits: its area is 1061's")
+            self.assertEqual(feed.main(), 0)  # the sixth failure in a row parks it
+            self.assertEqual(harness.parked_info(), {1061: ("launch", why)})
+            self.assertEqual(harness.idle_runs(1061), 0, "parked for launches, never as idle")
+            self.assertEqual(feed.main(), 0)  # parked: no launch of 1061, and its area is free for 1062
+        self.assertEqual(launched, [1061] * harness.LAUNCH_LIMIT + [1062])
+        self.assertEqual(harness.died_info(), {}, "the worker did not die: it never started")
+        self.assertEqual(self.has(1061), (True, True))
+        self.assertEqual(len(comments), 1)
+        self.assertIn("6 launches in a row failed before a session started — launch failing: 'wt/issue-1061'",
+                      comments[0][1])
+        log = self.log("worker-1061")
+        self.assertIn("LAUNCH FAILED before the session started (6 in a row, cap: 6) — not counted", log)
+        self.assertIn("parked after 6 launch failures in a row — launch failing: 'wt/issue-1061'", log)
+        text = digest_now()
+        self.assertIn("#1061 — launch failing: 'wt/issue-1061' is already checked out", text)
+        self.assertNotIn("card #1061 — launch failing", text, "listed once, as parked, not as stuck too")
+
+    def test_a_session_that_starts_resets_the_launch_failures_in_a_row(self) -> None:
+        for _ in range(harness.LAUNCH_LIMIT - 1):
+            harness.note_attempt(5)
+            self.assertTrue(harness.note_launch_failure(5, "fetch failed"))
+        harness.note_attempt(5)
+        harness.note_launched(5)
+        harness.note_attempt(5)
+        self.assertEqual(harness.note_launch_failure(5, "fetch failed"), 1, "counted afresh: not in a row")
+        self.assertEqual(harness.parked_cards(), frozenset())
 
 
 class SweepClosedTests(Case):
