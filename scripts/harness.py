@@ -1311,8 +1311,9 @@ def _session_stats_path() -> pathlib.Path:
 
 
 def note_session_stat(**record) -> None:
-    """One worker session, for the digest's per-harness line: harness, card, pull request, kind (new / rework /
-    review send-back), new commit or not, spend, exit code."""
+    """One worker session, for the digest's per-harness line and its per-harness-and-model week: harness, the
+    model the session ran on, card, pull request, kind (new / rework / review send-back), new commit or not,
+    spend, exit code."""
     line = json.dumps({"at": time.time(), **record}, sort_keys=True)
     try:
         with _session_stats_path().open("a", encoding="utf-8") as out:

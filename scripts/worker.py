@@ -569,7 +569,8 @@ def drive(cfg: common.Config, number: int, rework_pr: int | None) -> int:
     except harness.HarnessError:
         spend = None
     harness.note_session_stat(harness=use, card=number, pr=rework_pr or opened["pr"], kind=kind,
-                              new_commit=new_commit, spend=spend, rc=outcome.rc, stalled=outcome.stalled)
+                              new_commit=new_commit, spend=spend, rc=outcome.rc, stalled=outcome.stalled,
+                              model=cfg.worker_model)
     return finish(cfg, number, worktree, outcome, start_head, session_log, resume, failing)
 
 
