@@ -666,12 +666,26 @@ class ProcessesError(StateError):
     clean-up step that wanted it gone fails — the rest of the tick goes on."""
 
 
+LSOF_FALLBACK = "/usr/sbin/lsof"  # where macOS keeps it — and cron's PATH (/usr/bin:/bin) has no /usr/sbin
+
+
+def lsof_path() -> str:
+    """`lsof` on PATH, else LSOF_FALLBACK. Neither is a ProcessesError naming both places looked."""
+    found = shutil.which("lsof")
+    if found:
+        return found
+    if os.access(LSOF_FALLBACK, os.X_OK):
+        return LSOF_FALLBACK
+    raise ProcessesError(f"lsof was found neither on PATH ({os.environ.get('PATH', '')}) nor at {LSOF_FALLBACK}")
+
+
 def processes_in(path: pathlib.Path) -> dict:
     """pid -> working directory, for every process (but this one) whose working directory is `path` or under it.
-    `lsof` that cannot be run or fails says so: an unreadable process list is never "nothing there"."""
+    `lsof` that cannot be found, run, or fails says so: an unreadable process list is never "nothing there"."""
     root = os.path.realpath(path)
+    lsof = lsof_path()
     try:
-        done = subprocess.run(["lsof", "-w", "-n", "-P", "-d", "cwd", "-Fpn"], capture_output=True, text=True,
+        done = subprocess.run([lsof, "-w", "-n", "-P", "-d", "cwd", "-Fpn"], capture_output=True, text=True,
                               timeout=60)
     except (OSError, subprocess.SubprocessError) as exc:
         raise ProcessesError(f"lsof could not be run to find the processes in {path} "
