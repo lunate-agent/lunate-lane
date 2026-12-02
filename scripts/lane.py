@@ -87,6 +87,9 @@ def status(card: int) -> str:
     if data["launch"]:
         lines.append(f"  last launch: launch failing: {data['launch']} ({data['launch_failures']} of "
                      f"{harness.LAUNCH_LIMIT} in a row; not counted as a run or a rework round)")
+    if data["push"]:
+        lines.append(f"  last push: push failing: {data['push']} ({data['push_failures']} of {harness.PUSH_LIMIT} "
+                     "in a row; the commits are in the worktree; not counted as an idle run)")
     return "\n".join(lines)
 
 

@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from scripts import common, dispatch_card, github, harness, identity, open_pr, release, worker  # noqa: E402
+from scripts import common, digest, dispatch_card, github, harness, identity, open_pr, release, worker  # noqa: E402
 from scripts.common import GitError, LaneError  # noqa: E402
 from tests.helpers import REQUIRED, TempState, git, origin_and_clone, pull, review  # noqa: E402
 
@@ -999,6 +999,94 @@ class ReadyRunDriveTests(DriveCase):
         self.assertIn("done: 1. met", report[1])
         self.assertEqual(parking[0], 77)
         self.assertIn("convert it to a draft and mark it ready again", parking[1])
+
+
+class PushFailureDriveTests(DriveCase):
+    """#1087: the push of a branch the worker had committed to kept failing ("src refspec ... does not match any").
+    Three runs died on it, three more found the work done, made no new commit and were counted idle: parked as idle
+    after nine failed pushes. A failed push of the worker's commits is an infra failure: never an idle run."""
+
+    REASON = ("the push of wt/issue-3 was refused: error: src refspec refs/heads/wt/issue-3 does not match any\n"
+              "error: failed to push some refs to 'https://github.com/lunate-agent/lunate.git'")
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.push_ok = False
+
+        def dispatch(repo, number, arm=True, known=()):
+            self.dispatched.append(arm)
+            if not self.push_ok:
+                raise open_pr.PushError(self.REASON)
+            return {"number": 77, "url": "u", "author": "lunate-worker[bot]", "reused": False,
+                    "auto_merge": "armed" if arm else "not armed"}
+
+        dispatch_card.dispatch.side_effect = dispatch
+
+    def run_once(self, commit: bool) -> int:
+        harness.note_attempt(3)  # the feeder charges the idle run before it starts the worker
+        with self.fake_session(commit=commit):
+            return worker.drive(self.cfg, 3, None)
+
+    def log(self) -> str:
+        return (self.cfg.state / "logs" / "worker-3.log").read_text()
+
+    def test_a_failed_push_after_new_commits_is_push_failing_not_a_death_or_an_idle_run(self) -> None:
+        self.assertEqual(self.run_once(commit=True), 1)
+        data = harness.attempts(3)
+        self.assertEqual((data["idle_runs"], data["died"], data["parked"]), (0, "", False))
+        self.assertEqual(harness.push_info(), {3: "the push of wt/issue-3 was refused: error: src refspec "
+                                                  "refs/heads/wt/issue-3 does not match any"})
+        self.assertIn("PUSH FAILED (1 in a row, cap: 6) — the commits stay in the worktree; not counted as an idle "
+                      "run: push failing: the push of wt/issue-3 was refused", self.log())
+        self.assertEqual(self.comments, [], "nothing reached GitHub, so nothing is posted")
+
+    def test_1087s_shape_runs_on_unpushed_commits_are_not_idle_and_six_failed_pushes_park_as_push_failing(self):
+        self.assertEqual(self.run_once(commit=True), 1)
+        for _ in range(4):  # the work is done: each run makes no new commit, and its push fails again
+            self.assertEqual(self.run_once(commit=False), 1)
+        data = harness.attempts(3)
+        self.assertEqual((data["idle_runs"], data["parked"], data["push_failures"]), (0, False, 5),
+                         "four runs past the idle cap of 3, and still not one idle run")
+        self.assertIn("no new commit, on 1 commit(s) an earlier push could not deliver — idle run 1 of 3 unless the "
+                      "push fails again", self.log())
+        self.assertNotIn("idle run 1 of 3\n", self.log())
+        self.assertEqual(self.run_once(commit=False), 1)
+        first = "the push of wt/issue-3 was refused: error: src refspec refs/heads/wt/issue-3 does not match any"
+        self.assertEqual(harness.parked_info(), {3: ("push", first)})
+        self.assertEqual(harness.parked_line(harness.parked_info()[3]), f"push failing: {first}")
+        self.assertEqual(harness.attempts(3)["idle_runs"], 0)
+        self.assertIn(f"parked after 6 push failures in a row — push failing: {first}", self.log())
+        (number, body), = self.comments
+        self.assertEqual(number, 3, "no pull request was ever opened: the park is said on the issue")
+        self.assertIn("6 pushes in a row failed after the worker made its commits — push failing:", body)
+        self.assertIn("the commits are in the card's worktree", body)
+
+    def test_the_digest_says_push_failing_while_it_fails_and_lists_it_once_parked(self) -> None:
+        def digest_now():
+            return digest.compose(self.cfg, [], [], [], REQUIRED,
+                                  digest.datetime.datetime.now(digest.datetime.timezone.utc), harness.parked_info(),
+                                  died=harness.died_info(), launches=harness.launch_info(),
+                                  pushes=harness.push_info())
+
+        self.run_once(commit=True)
+        text = digest_now()
+        self.assertIn("card #3 — push failing: the push of wt/issue-3 was refused: error: src refspec", text)
+        self.assertNotIn("worker died", text)
+        for _ in range(harness.PUSH_LIMIT - 1):
+            self.run_once(commit=False)
+        text = digest_now()
+        self.assertIn("#3 — push failing: the push of wt/issue-3 was refused", text)
+        self.assertNotIn("card #3 — push failing", text, "listed once, as parked, not as stuck too")
+
+    def test_once_the_push_works_the_unpushed_commits_go_up_and_the_failure_is_cleared(self) -> None:
+        self.assertEqual(self.run_once(commit=True), 1)
+        self.push_ok = True
+        self.assertEqual(self.run_once(commit=False), 1, "a run with no new commit is still incomplete (problems)")
+        self.assertEqual(self.dispatched[-1], False, "pushed, as a draft with auto-merge off")
+        data = harness.attempts(3)
+        self.assertEqual((data["push"], data["push_failures"]), ("", 0))
+        self.assertEqual(harness.push_info(), {})
+        self.assertEqual(self.comments[0][0], 77, "the report is posted on the pull request the push opened")
 
 
 class NeedsPersonDriveTests(DriveCase):

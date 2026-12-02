@@ -124,7 +124,11 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
      ("LAUNCH FAILED before the session started"), retried each tick, and in the digest as "launch failing:
      <reason>" (and `lane.py status`) until a session starts. After 6 launch failures in a row (about an hour of
      ticks) the card is parked as "launch failing: <reason>", with a comment: a parked card frees its WIP slot and
-     its area, so one broken setup does not hold up its whole area. A run that fails after its session
+     its area, so one broken setup does not hold up its whole area. A push that fails after the worker made its
+     commits (#1087) is an infra failure too: the commits stay in the worktree, the run is not an idle run —
+     neither is a later run that finds the work done and only has those commits to push — and it is logged
+     ("PUSH FAILED"), in the digest as "push failing: <reason>" and in `lane.py status` until a push succeeds;
+     after 6 in a row the card is parked as "push failing: <reason>". Any other run that fails after its session
      started is a death, and counts. Use
      `scripts/lane.py` rather than touching `<state>/attempts/` by hand:
 
@@ -328,7 +332,8 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
    the merge queue for a real failure, "stuck in queue" after two infra re-enqueues at one head, any pull request
    open for more than a day, and a card whose last worker run failed by name before its session could end —
    "worker died: <reason>", also in `lane.py status`, and a card whose launch keeps failing before any session
-   starts — "launch failing: <reason>"); the parked cards and why; the umbrella cards, each with how
+   starts — "launch failing: <reason>" — or whose worker's commits keep failing to push — "push failing:
+   <reason>"); the parked cards and why; the umbrella cards, each with how
    many linked cards (open blockers and open sub-issues) are still open; **Merge queue since yesterday**
    ("re-enqueued #n (infra)", "rework #n (queue conflict)", "rework #n (queue failure: <job>)", from
    `<state>/queue/events.jsonl`); and what merged since yesterday, with titles.
@@ -528,7 +533,9 @@ delivers it (cron mail, or the orchestrator's own scheduler capturing stdout). B
     push's token reaches git through a `GIT_ASKPASS` helper that reads a mode-600 file in a denied directory,
     and answers only a prompt for exactly `https://x-access-token@github.com`. Files a killed push left there are
     swept at the start of every feeder tick and every push. The push itself goes from a
-    lane-private bare mirror (`<state>/push-mirror.git`, whose config is checked) to the explicit URL
+    lane-private bare mirror (`<state>/push-mirror.git`, whose config is checked; the branch's copy there is read
+    back, since git drops a ref from a shallow checkout and still exits 0, and a shallow checkout is deepened
+    from its `origin` first — #1087) to the explicit URL
     `https://github.com/lunate-agent/lunate.git`, with system and global config off and hooks pointing nowhere,
     so nothing a session writes into the checkout's config (a `pushurl`, an `insteadOf`) decides where the
     token goes. The model key is in the session's own environment by design.

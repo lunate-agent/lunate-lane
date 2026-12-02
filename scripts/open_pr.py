@@ -43,6 +43,11 @@ class OpenPrError(common.LaneError):
     """Anything that stops the pull request being opened. Never carries a token."""
 
 
+class PushError(OpenPrError):
+    """The branch exists with commits, but they did not reach GitHub: the copy into the push mirror or the push
+    itself failed. The worker's commits stay in its worktree; the run is no idle run (worker.finish)."""
+
+
 class ReadyRunError(OpenPrError):
     """The pull request was marked ready, but CI never ran it as ready on its head — not even after one draft and
     ready toggle. It is left ready and unarmed; the card is parked with this as the reason."""
@@ -317,17 +322,44 @@ def push(repo: pathlib.Path, branch: str, token: str, url: str | None = None) ->
     source = repo / ".git"
     if source.is_symlink() or not source.is_dir():  # never follow a worktree's .git pointer file
         raise OpenPrError(f"{repo} is not a checkout with its own .git directory — push from the checkout")
-    mirror = push_mirror()
-    ref = f"refs/heads/{branch}"
-    _run_git(["-C", str(mirror), "fetch", "-q", "--no-tags", "--no-write-fetch-head", str(source.resolve()),
-              f"+{ref}:{ref}"],
-             None, env, f"copying {branch} into the push mirror")
-    sweep_secret_dir()
-    secret_env = push_env(token, _secret_dir(), url)
+    head = exists.stdout.strip()
     try:
-        _run_git(["-C", str(mirror), "push", url, f"{ref}:{ref}"], None, secret_env, f"the push of {branch}", token)
-    finally:
-        _drop_push_files(secret_env)
+        unshallow(repo)
+        mirror = push_mirror()
+        ref = f"refs/heads/{branch}"
+        _run_git(["-C", str(mirror), "fetch", "-q", "--no-tags", "--no-write-fetch-head", str(source.resolve()),
+                  f"+{ref}:{ref}"],
+                 None, env, f"copying {branch} into the push mirror")
+        # git can refuse a ref and still exit 0 (a shallow source: "shallow roots are not allowed to be updated");
+        # the push from the mirror then fails as "src refspec ... does not match any" (#1087). Read it back.
+        copied = subprocess.run(["git", *SAFE_GIT, "-C", str(mirror), "rev-parse", "--verify", "--quiet", ref],
+                                capture_output=True, text=True, env=env, timeout=60).stdout.strip()
+        if copied != head:
+            raise PushError(f"{branch} at {head[:9]} did not reach the push mirror {mirror} (it holds "
+                            f"{copied[:9] or 'no such branch'}) — git refused the copy without failing")
+        sweep_secret_dir()
+        secret_env = push_env(token, _secret_dir(), url)
+        try:
+            _run_git(["-C", str(mirror), "push", url, f"{ref}:{ref}"], None, secret_env, f"the push of {branch}",
+                     token)
+        finally:
+            _drop_push_files(secret_env)
+    except PushError:
+        raise
+    except (OpenPrError, OSError, subprocess.SubprocessError) as exc:
+        raise PushError(str(exc)) from exc
+
+
+def unshallow(repo: pathlib.Path) -> None:
+    """A shallow checkout (`.git/shallow`, written by some `fetch --depth`: ~/dev/lunate turned shallow at 21:46 on
+    1 Dec) cannot hand a branch to the mirror — git drops the ref ("shallow roots are not allowed to be updated").
+    The lane deepens it again from its own `origin` before the copy; the objects are usually still all there."""
+    if not (repo / ".git" / "shallow").exists():
+        return
+    try:
+        common.git(repo, "fetch", "-q", "--unshallow", "origin")
+    except common.GitError as exc:
+        raise PushError(f"the checkout {repo} is shallow, and `git fetch --unshallow origin` failed: {exc}") from exc
 
 
 def _graphql(token: str, query: str, variables: dict, what: str) -> dict:
