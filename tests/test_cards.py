@@ -116,8 +116,38 @@ class AreaTests(unittest.TestCase):
         launches, notes = plan([card(2, "area/tui", "kind/bug")], worker_pulls=full)
         self.assertEqual(started(launches), [])
         self.assertIn("WIP 5 of 5 — no new card", notes)
-        launches, _ = plan([card(2, "area/tui", "kind/bug"), card(4, "area/tui", "kind/bug")], worker_pulls=held)
-        self.assertEqual(started(launches), [(2, None), (4, None)], "two bugs in one area both start")
+
+    def test_1080s_shape_a_bug_waits_for_another_bug_in_its_area(self) -> None:
+        """#1080 and #1081, both area/core + kind/bug: #1081 started at 21:40 while #1080 (PR #1082) was in
+        flight, and their spec deltas conflicted. A bug still passes ordinary cards of its area, never a bug."""
+        in_flight = [pull(1082, 1080)]
+        launches, notes = plan([card(1080, "area/core", "kind/bug"), card(1081, "area/core", "kind/bug")],
+                               worker_pulls=in_flight)
+        self.assertEqual(started(launches), [])
+        self.assertIn("#1081 skipped — a bug in area/core already in flight", notes)
+        # the bug's own labels on the pull request count as well as its card's
+        launches, _ = plan([card(1081, "area/core", "kind/bug")],
+                           worker_pulls=[pull(1082, 1080, labels=("area/core", "kind/bug"))])
+        self.assertEqual(started(launches), [])
+        # a running bug worker, before its pull request exists
+        launches, _ = plan([card(1080, "area/core", "kind/bug"), card(1081, "area/core", "kind/bug")],
+                           running={1080: frozenset({"area/core"})})
+        self.assertEqual(started(launches), [])
+        # two bugs due in one tick: the first starts, the second waits for it
+        launches, notes = plan([card(2, "area/tui", "kind/bug"), card(4, "area/tui", "kind/bug")])
+        self.assertEqual(started(launches), [(2, None)])
+        self.assertIn("#4 skipped — a bug in area/tui already in flight", notes)
+        # a bug of another area, and a bug next to an ordinary card of its area, still start
+        launches, _ = plan([card(1081, "area/core", "kind/bug"), card(5, "area/tui", "kind/bug")],
+                           worker_pulls=[pull(101, 1, labels=("area/core",))])
+        self.assertEqual(sorted(started(launches)), [(5, None), (1081, None)])
+
+    def test_a_running_worker_off_the_milestone_holds_its_area_against_bugs(self) -> None:
+        launches, _ = plan([card(2, "area/core", "kind/bug")], running={77: frozenset({"area/core"})})
+        self.assertEqual(started(launches), [], "its labels cannot be seen: it might be a bug")
+        launches, _ = plan([card(2, "area/core", "kind/bug"), card(77, "area/core")],
+                           running={77: frozenset({"area/core"})})
+        self.assertEqual(started(launches), [(2, None)], "an ordinary card it is: the bug passes it")
 
     def test_an_area_held_by_an_open_worker_pr_is_skipped(self) -> None:
         launches, notes = plan([card(2, "area/tui"), card(3)], worker_pulls=[pull(101, 1, labels=("area/tui",))])

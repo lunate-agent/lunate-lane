@@ -7,8 +7,11 @@ be tested without a network.
     room:   total WIP (cards with an open worker PR or a running worker, less parked cards with no worker
             running) below the limit, and no other card of the same area in flight — a parked card with no worker
             running holds neither a WIP slot nor its area: it waits on a person, and a conflict it meets later is
-            handled by its rework merging main. A `kind/bug` card skips the area rule (it still counts toward WIP,
-            still waits on its blocked-by, and still holds its area for the cards after it)
+            handled by its rework merging main. A `kind/bug` card skips the area rule against ordinary cards, but
+            not against another bug: it waits while a bug of its area is in flight (#1080 and #1081, both
+            area/core bugs, ran at once and their spec deltas conflicted). It still counts toward WIP, still waits
+            on its blocked-by, and still holds its area for the cards after it. An in-flight card whose labels
+            the lane cannot see (a running worker off the milestone) holds its areas against bugs too
     skip:   an issue labelled `kind/decision` is a question for a maintainer, not work: never started; an issue
             labelled `kind/umbrella` only groups other cards: never started, and a pull request that carries it is
             never reworked (#192 started the moment its last blocker closed, and its PR #917 collided with #910). Blocking is
@@ -130,6 +133,15 @@ def plan(*, cards: list[Card], open_pulls: list[Pull], worker_pulls: list[Pull],
     in_flight = {("card", p.card) if p.card is not None else ("pr", p.number) for p in active}
     in_flight |= {("card", card) for card in running}
     occupied = frozenset().union(*(pull_areas(p) for p in active), *running.values())
+
+    def holds_for_bugs(number: int | None, labels: frozenset = frozenset()) -> bool:
+        """A bug in flight — or one the lane cannot tell is not a bug — holds its areas against other bugs."""
+        if number is not None and number not in by_number and not labels:
+            return True
+        return rules.bug_label in labels | (by_number[number].labels if number in by_number else frozenset())
+
+    bug_held = frozenset().union(*(pull_areas(p) for p in active if holds_for_bugs(p.card, p.labels)),
+                                 *(areas for card, areas in running.items() if holds_for_bugs(card)))
     taken = {n for p in open_pulls for n in (p.card, *p.cards) if n is not None} | set(running)
 
     reasons = {p.number: rework_reason(p, rules.reviewer_app, required, reran) for p in worker_pulls}
@@ -166,11 +178,17 @@ def plan(*, cards: list[Card], open_pulls: list[Pull], worker_pulls: list[Pull],
         if card.blocked_by:
             notes.append(f"#{card.number} waits on " + ", ".join(f"#{n}" for n in card.blocked_by))
             continue
-        if areas & occupied and rules.bug_label not in card.labels:  # a bug is not held back by its area
+        bug = rules.bug_label in card.labels
+        if areas & occupied and not bug:
             notes.append(f"#{card.number} skipped — {', '.join(sorted(areas & occupied))} already in flight")
+            continue
+        if areas & bug_held and bug:  # a bug passes ordinary cards of its area, never another bug
+            notes.append(f"#{card.number} skipped — a bug in {', '.join(sorted(areas & bug_held))} already in flight")
             continue
         launches.append(Launch(card.number, None, areas))
         wip += 1
         occupied |= areas
+        if bug:
+            bug_held |= areas
         taken.add(card.number)
     return launches, notes

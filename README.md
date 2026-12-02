@@ -107,7 +107,9 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
      running (they wait on a person, not on the lane) — and at most one card in flight per `area/*` label, where a
      parked card with no worker running holds no area either (a conflict it meets later is its rework's to
      resolve by merging main). A card without an area label has no area limit. A
-     `kind/bug` card skips the area limit; it still counts toward WIP and still waits on its blocked-by.
+     `kind/bug` card skips the area limit against ordinary cards, but not against another bug: it waits while
+     a bug of its area is in flight (#1080 and #1081, two `area/core` bugs run at once, conflicted in their spec
+     deltas). It still counts toward WIP and still waits on its blocked-by.
    - **parked cards**: a card is parked when its worker runs ended with no new commit three times in a row (new
      card or rework), when the reviewer has requested changes on one pull request's head three times (rework
      rounds), or when one pull request has gone back to a worker six times for anything else — a conflict with
