@@ -10,6 +10,10 @@
     .venv/bin/python scripts/lane.py release --status               # where the open release is, what it waits on
     .venv/bin/python scripts/lane.py release --fix-pr 1012          # tag the open release on a merged release fix
 
+Every command but status first checks its interpreter — the lane's venv, the cryptography package, both App keys
+readable — and refuses before it changes anything, naming the venv's python to run it with: an unpark under the
+system Python once cleared the park and then could not mint the token to take its label off.
+
 Park and unpark take the feeder's lock, so they never interleave with a tick (a busy lock is a refusal: try again
 in a minute). Unpark refuses while a worker runs the card. Both need a --reason, and both write a line to
 `<state>/logs/lane.log` with the time, who ran it (the login, `$LANE_ACTOR` if set, the parent process, and
@@ -22,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import os
 import pathlib
 import subprocess
@@ -41,6 +46,56 @@ FINDINGS = 8  # blocking findings shown per pull request
 
 class RefusedError(LaneError):
     """The command was refused; nothing changed."""
+
+
+def venv_python() -> str:
+    """The interpreter lane.py is meant to run under: this checkout's venv, as `~/...` when under the home."""
+    path = str(common.ROOT / ".venv" / "bin" / "python")
+    home = str(pathlib.Path.home())
+    return "~" + path[len(home):] if path.startswith(home + os.sep) else path
+
+
+def environment_problems(cfg: common.Config) -> list[str]:
+    """What stops this interpreter from finishing a command that changes state: no venv, no `cryptography` (the
+    worker identity is minted mid-command, after the lane's own state has changed: an unpark under the system
+    Python cleared the park, then failed to unlabel it), an App config or key that cannot be read. Checked before
+    anything changes. The keys are read and parsed, never printed."""
+    found = []
+    if sys.prefix == sys.base_prefix:
+        found.append(f"{sys.executable} is not a virtualenv's python")
+    try:
+        from cryptography.hazmat.primitives import serialization
+    except ImportError:
+        found.append(f"the cryptography package is missing from {sys.executable}")
+        serialization = None
+    try:
+        apps = json.loads(cfg.app_config.read_text())
+        keys = {name: pathlib.Path(app["key"]).expanduser() for name, app in apps.items()}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        return found + [f"the App config {cfg.app_config} could not be read ({exc.__class__.__name__})"]
+    for name in ("worker", "reviewer"):
+        if name not in keys:
+            found.append(f"the App config {cfg.app_config} has no {name} identity")
+            continue
+        try:
+            raw = keys[name].read_bytes()
+        except OSError as exc:
+            found.append(f"the {name} App key {keys[name]} could not be read ({exc.__class__.__name__})")
+            continue
+        if serialization is not None:
+            try:
+                serialization.load_pem_private_key(raw, password=None)
+            except Exception:  # never the key's bytes, never the parser's words about them
+                found.append(f"the {name} App key {keys[name]} is not a readable private key")
+    return found
+
+
+def check_environment(command: str) -> None:
+    """Refuse, before anything changes, a command this interpreter could not finish."""
+    problems = environment_problems(common.config())
+    if problems:
+        raise RefusedError(f"lane.py {command} needs the lane's venv: " + "; ".join(problems)
+                           + f" — nothing was changed; run it with {venv_python()} scripts/lane.py")
 
 
 def actor() -> str:
@@ -281,6 +336,8 @@ def main(argv=None) -> int:
     if args.command == "rereview" and bool(args.pr) == args.all_open:
         parser.error("rereview takes pull request numbers or --all-open, not both or neither")
     try:
+        if args.command != "status":  # status only reads; every other command changes state or calls GitHub
+            check_environment(args.command)
         if args.command == "status":
             print(status(args.card))
         elif args.command == "rereview":

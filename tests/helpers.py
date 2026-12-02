@@ -140,7 +140,9 @@ class TempState:
         common._CONFIG = self.cfg
         self.github = FakeIssues()
         # the feeder compares the lane's own checkout with origin each tick: never a real fetch in a test
-        self._fakes = [*self.github.install(), mock.patch.object(common, "lane_behind", return_value=(0, "a" * 40, "a" * 40))]
+        self._fakes = [*self.github.install(), mock.patch.object(common, "lane_behind", return_value=(0, "a" * 40, "a" * 40)),
+                       # lane.py's check of its venv and the App keys: the state has no keys (test_lane checks it)
+                       mock.patch("scripts.lane.environment_problems", return_value=[])]
         for patch in self._fakes:
             patch.start()
 
