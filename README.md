@@ -138,6 +138,9 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
          .venv/bin/python scripts/lane.py rereview 820                # review again at its head, today's brief
          .venv/bin/python scripts/lane.py rereview --all-open         # every open worker pull request, in turn
 
+     Every command but `status` first checks its interpreter — the lane's venv, the `cryptography` package, both
+     App keys readable — and refuses before it changes anything, naming the venv's python to run it with (an
+     unpark under the system Python once cleared the park, then could not mint the token to take its label off).
      Park and unpark take the feeder's lock (refused while a tick runs — try again in a minute); unpark is
      refused while a worker runs the card. Both need a `--reason` and write a line to `<state>/logs/lane.log`
      with the time, who ran it (login, `$LANE_ACTOR` if set, parent process, terminal or not) and the reason. A

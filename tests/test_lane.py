@@ -11,6 +11,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from scripts import common, digest, harness, lane  # noqa: E402
 from tests.helpers import TempState  # noqa: E402
 
+ENVIRONMENT_PROBLEMS = lane.environment_problems  # the real one: TempState stands it in with "no problems"
+
 
 def run(*argv):
     out, err = io.StringIO(), io.StringIO()
@@ -167,3 +169,80 @@ class RereviewCommandTests(unittest.TestCase):
         for argv in (["rereview"], ["rereview", "820", "--all-open"]):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 lane.main(argv)
+
+
+class EnvironmentCheckTests(unittest.TestCase):
+    """An unpark run under the system Python cleared the park, then could not mint the worker identity ("the
+    cryptography package is required") to take the label off: half changed. lane.py checks its interpreter and
+    the App keys before it changes anything."""
+
+    def setUp(self) -> None:
+        self.state = TempState()
+        self.addCleanup(self.state.close)
+        live = mock.patch.object(harness, "live_pid", return_value=None)
+        live.start()
+        self.addCleanup(live.stop)
+        real = mock.patch.object(lane, "environment_problems", ENVIRONMENT_PROBLEMS)
+        real.start()
+        self.addCleanup(real.stop)
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        pem = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+        config = self.state.cfg.app_config
+        config.parent.mkdir(parents=True, exist_ok=True)
+        apps = {}
+        for name in ("worker", "reviewer"):
+            key = config.parent / f"{name}.pem"
+            key.write_bytes(pem)
+            apps[name] = {"app_id": 1, "installation_id": 2, "key": str(key)}
+        config.write_text(__import__("json").dumps(apps))
+        harness.park(1088, "person", "a decision")
+        self.github = self.state.github
+
+    def assert_unchanged(self, rc: int, text: str) -> None:
+        self.assertEqual(rc, 1)
+        self.assertIn("nothing was changed; run it with ", text)
+        self.assertIn(f"{lane.common.ROOT}/.venv/bin/python".replace(str(pathlib.Path.home()), "~"), text)
+        self.assertEqual(harness.parked_info(), {1088: ("person", "a decision")}, "still parked")
+        self.assertEqual(self.github.comments, [])
+        self.assertFalse((self.state.cfg.state / "logs" / "lane.log").exists(), "no unpark was logged")
+
+    def test_the_lanes_own_venv_with_readable_keys_has_no_problems(self) -> None:
+        if sys.prefix == sys.base_prefix:
+            self.skipTest("the suite runs outside a venv")
+        self.assertEqual(lane.environment_problems(self.state.cfg), [])
+
+    def test_an_unpark_without_cryptography_changes_nothing_and_names_the_venv(self) -> None:
+        blocked = {name: None for name in ("cryptography", "cryptography.hazmat", "cryptography.hazmat.primitives",
+                                           "cryptography.hazmat.primitives.serialization")}
+        with mock.patch.dict(sys.modules, blocked), mock.patch.object(lane.parked, "unflag") as unflag:
+            rc, text = run("unpark", "1088", "--reason", "decided")
+        self.assert_unchanged(rc, text)
+        self.assertIn("the cryptography package is missing from", text)
+        unflag.assert_not_called()
+
+    def test_the_system_python_is_refused(self) -> None:
+        with mock.patch.object(sys, "base_prefix", sys.prefix):
+            rc, text = run("unpark", "1088", "--reason", "decided")
+        self.assert_unchanged(rc, text)
+        self.assertIn("is not a virtualenv's python", text)
+
+    def test_an_unreadable_or_broken_app_key_is_refused_by_name(self) -> None:
+        (self.state.cfg.app_config.parent / "worker.pem").unlink()
+        (self.state.cfg.app_config.parent / "reviewer.pem").write_text("not a key")
+        rc, text = run("unpark", "1088", "--reason", "decided")
+        self.assert_unchanged(rc, text)
+        self.assertIn("worker.pem could not be read (FileNotFoundError)", text)
+        self.assertIn("reviewer.pem is not a readable private key", text)
+        self.assertNotIn("not a key", text.replace("not a readable", ""))
+
+    def test_park_is_checked_too_and_status_is_not(self) -> None:
+        self.state.cfg.app_config.unlink()
+        rc, text = run("park", "780", "--reason", "x")
+        self.assertEqual(rc, 1)
+        self.assertIn("could not be read", text)
+        self.assertNotIn(780, harness.parked_info())
+        rc, text = run("status", "1088")
+        self.assertEqual(rc, 0)
+        self.assertIn("parked: yes", text)
