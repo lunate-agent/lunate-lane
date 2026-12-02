@@ -71,9 +71,10 @@ def decide_all(cfg: common.Config) -> tuple[list[cards.Launch], list[str], list[
                and p.ejection is not None and p.ejection.kind == "infra" and p.review_decision == "APPROVED"
                and github.verdict(p, cfg.reviewer_app) == "APPROVED"]
     superseded = [p for p in worker_pulls if p.state == "OPEN" and github.superseded_by_person(p, cfg.reviewer_app)[1]]
-    # a dismissed verdict with nothing after it is due for a review (#1089), and review skips a draft: marked ready
-    to_ready = [p for p in worker_pulls if p.state == "OPEN" and p.draft and p.card not in running
-                and p.card not in parked and github.review_due_after_dismissal(p, cfg.reviewer_app)
+    # a dismissed verdict with nothing after it is due for a review (#1089), and review skips a draft; an approved
+    # head left a draft is enqueued once ready: both are marked ready, never sent to a worker
+    to_ready = [p for p in worker_pulls if p.card not in running and p.card not in parked
+                and github.ready_without_worker(p, cfg.reviewer_app)
                 and cards.rework_reason(p, cfg.reviewer_app, required, reran) is None]
     # a fragment that lands while a release pull request is open ships in neither changelog (lunate#1003 after #1006):
     # it waits for the release to merge. Read only when one would be enqueued, so a quiet tick costs nothing.
@@ -95,9 +96,9 @@ def decide_all(cfg: common.Config) -> tuple[list[cards.Launch], list[str], list[
 
 
 def ready_for_review(cfg: common.Config, p: github.Pull, dry_run: bool) -> None:
-    """Mark a draft ready, auto-merge off, so the review tick takes it: its verdict was dismissed and nothing came
-    after (#1089). It is enqueued like any other once the reviewer approves it."""
-    what = f"#{p.number} ready for review at {p.head[:8]} (its verdict was dismissed, nothing newer)"
+    """Mark a draft ready, auto-merge off, that needs no worker (`github.ready_without_worker`): one whose verdict
+    was dismissed is reviewed by the next review tick (#1089), an approved one is enqueued by a later feeder tick."""
+    what = f"#{p.number} ready at {p.head[:8]} ({github.ready_without_worker(p, cfg.reviewer_app)})"
     if dry_run:
         common.log(JOB, f"would mark {what}")
         return

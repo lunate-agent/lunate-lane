@@ -1021,8 +1021,8 @@ class Shape1089Tests(unittest.TestCase):
                                                                          {"ready_only": True}))
         self.assertIn("#1092: its review at a6203895 was dismissed and nothing came after — due for a review, not a "
                       "rework (marked ready for it)", self.log())
-        self.assertIn("marked #1092 ready for review at a6203895 (its verdict was dismissed, nothing newer), "
-                      "auto-merge off", self.log())
+        self.assertIn("marked #1092 ready at a6203895 (its verdict was dismissed, nothing newer), auto-merge off",
+                      self.log())
         ready = self.shape(draft=False)
         self.assertIsNone(review_job.skip_reason(ready, REQUIRED, {}, "lunate-reviewer"), "the review is due")
 
@@ -1043,6 +1043,28 @@ class Shape1089Tests(unittest.TestCase):
         self.shape(draft=False, mergeable="CONFLICTING")
         self.assertEqual(feed.main(), 0)
         self.assertEqual([(l.card, l.rework_pr, l.reason) for l in self.started], [(1089, 1092, github.CONFLICT)])
+
+    def test_an_approval_after_the_dismissal_left_a_draft_by_a_rework_is_marked_ready_not_reworked(self) -> None:
+        """22:38–22:46: the re-review approved a62038957 at 21:39:59Z; the rework started at 21:40 on the Decision
+        made it a draft again. The approval was written after the Decision (no Decision rework), and an approved
+        draft is not an orphan: marked ready, then enqueued like any approved pull request."""
+        from scripts.github import Review
+        approved = Review("lunate-reviewer", "APPROVED", self.HEAD, "approve", 5913, "2026-12-02T21:39:59Z")
+        p = self.shape(approved)
+        github.newer_decision.return_value = ""  # the approval was submitted after it appeared (test_github)
+        self.assertEqual(github.ready_without_worker(p, "lunate-reviewer"), "approved at a6203895")
+        self.assertEqual(feed.main(), 0)
+        self.assertEqual(self.started, [])
+        self.assertEqual(self.settled[0][0][1], 1092)
+        self.assertIn("#1092 is a draft approved at a6203895 — marked ready, not reworked", self.log())
+
+    def test_a_draft_with_no_verdict_at_its_head_is_still_an_orphan(self) -> None:
+        p = self.shape(reviews=())
+        self.assertEqual(github.ready_without_worker(p, "lunate-reviewer"), "")
+        github.newer_decision.return_value = ""
+        self.assertEqual(feed.main(), 0)
+        self.assertEqual([(l.card, l.reason) for l in self.started], [(1089, "orphaned draft")])
+        self.assertEqual(self.settled, [])
 
     def test_a_persons_review_after_the_dismissal_is_newer_so_the_rule_does_not_apply(self) -> None:
         from scripts.github import Review

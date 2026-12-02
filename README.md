@@ -192,6 +192,8 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
      usually with a Decision), the next step is a review: the feeder launches no worker (#1089: three reworks
      with nothing to change parked the card as idle), marks a draft ready with auto-merge off, and the review tick
      reviews the head. A conflict or a red check still goes to a worker; a new commit is the ordinary rule again.
+     Likewise a draft whose head carries a standing approval (a rework that changed nothing left it a draft) is
+     marked ready and then enqueued, not relaunched as an orphaned draft.
      If the worker armed auto-merge on it (it does when it marks a pull request ready), GitHub's auto-merge
      usually gets there first: it enqueues the pull request the moment it reads APPROVED, and the timeline
      attributes the `added_to_merge_queue` to the arming identity, `lunate-worker` — with no feeder log line,

@@ -29,7 +29,8 @@ import json
 import pathlib
 
 from scripts.common import ConfigError
-from scripts.github import Card, Pull, needs_person, review_due_after_dismissal, stuck_reason, verdict, waits_line
+from scripts.github import (Card, Pull, needs_person, ready_without_worker, review_due_after_dismissal, stuck_reason,
+                            verdict, waits_line)
 
 ORPHANED = "orphaned draft"
 PERSON = "needs a person: "
@@ -107,7 +108,8 @@ def rework_reason(p: Pull, reviewer_app: str, required: frozenset = frozenset(),
     if stuck:
         return stuck
     if p.state == "OPEN" and p.draft:
-        return ORPHANED
+        # an approved head left a draft by a run that changed nothing is marked ready by the feeder, not relaunched
+        return None if ready_without_worker(p, reviewer_app) else ORPHANED
     return None
 
 
@@ -151,10 +153,13 @@ def plan(*, cards: list[Card], open_pulls: list[Pull], worker_pulls: list[Pull],
 
     reasons = {p.number: rework_reason(p, rules.reviewer_app, required, reran) for p in worker_pulls}
     for p in worker_pulls:
-        if p.state == "OPEN" and reasons[p.number] is None and review_due_after_dismissal(p, rules.reviewer_app) \
-                and p.card not in parked:
+        if p.state != "OPEN" or reasons[p.number] is not None or p.card in parked:
+            continue
+        if review_due_after_dismissal(p, rules.reviewer_app):
             notes.append(f"#{p.number}: its review at {p.head[:8]} was dismissed and nothing came after — due for a "
                          "review, not a rework" + (" (marked ready for it)" if p.draft else ""))
+        elif ready_without_worker(p, rules.reviewer_app):
+            notes.append(f"#{p.number} is a draft approved at {p.head[:8]} — marked ready, not reworked")
     for p in worker_pulls:  # a draft whose card waits on an open issue resumes when that closes, not before
         if reasons[p.number] == ORPHANED and p.waits_on and p.card not in running and p.card not in parked:
             reasons[p.number] = None

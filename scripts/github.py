@@ -547,6 +547,19 @@ def review_due_after_dismissal(p: Pull, reviewer: str) -> bool:
     return last.author == reviewer and last.state == "DISMISSED" and last.commit == p.head
 
 
+def ready_without_worker(p: Pull, reviewer: str) -> str:
+    """Why an open draft needs no worker, only to be marked ready: its verdict was dismissed with nothing after it
+    (a review is next), or an approval stands on its head (a rework that changed nothing left it a draft: #1092 was
+    approved at 21:39:59Z, and the rework started at 21:40 on the old Decision turned it back into one). '' else."""
+    if p.state != "OPEN" or not p.draft:
+        return ""
+    if review_due_after_dismissal(p, reviewer):
+        return "its verdict was dismissed, nothing newer"
+    if verdict(p, reviewer) == "APPROVED":
+        return f"approved at {p.head[:8]}"
+    return ""
+
+
 def person_approved(p: Pull, reviewer: str) -> str:
     """The login of a person (not the reviewer bot) whose approval on the current head stands, or ''."""
     if verdict(p, reviewer) != "APPROVED":
