@@ -291,6 +291,68 @@ class FailurePathTests(OpenPrCase):
         self.assertEqual(subprocess.run(["git", "-C", str(origin), "rev-parse", "wt/issue-3"], capture_output=True,
                                         text=True).stdout.strip(), first)
 
+    def test_a_worktree_branch_pushes_from_a_shallow_checkout(self) -> None:
+        """#1087: the checkout turned shallow (a `fetch --depth=1`), so git dropped the branch from the mirror copy
+        while exiting 0, and every push failed as "src refspec ... does not match any". A real worktree branch, a
+        real shallow checkout, a real push through the mirror to a local origin: the lane deepens the checkout and
+        the branch arrives at its head."""
+        open_pr.push = self.saved[2]
+        origin, seed, checkout = self.repo / "origin.git", self.repo / "seed", self.repo / "checkout"
+
+        def git(where, *args):
+            return subprocess.run(["git", "-C", str(where), *args], check=True, capture_output=True,
+                                  text=True).stdout.strip()
+
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+        subprocess.run(["git", "clone", "-q", str(origin), str(seed)], check=True, capture_output=True)
+        for args in (["config", "user.email", "s@example.invalid"], ["config", "user.name", "s"],
+                     ["commit", "-q", "--allow-empty", "-m", "one"], ["commit", "-q", "--allow-empty", "-m", "two"],
+                     ["push", "-q", "origin", "HEAD:main"]):
+            git(seed, *args)
+        # file:// so the depth is honoured, as over https; the checkout is full first, then a fetch makes it shallow
+        subprocess.run(["git", "clone", "-q", f"file://{origin}", str(checkout)], check=True, capture_output=True)
+        git(seed, "commit", "-q", "--allow-empty", "-m", "three: the merge the depth fetch stops at")
+        git(seed, "push", "-q", "origin", "HEAD:main")
+        git(checkout, "fetch", "-q", "--depth=1", "origin", "main")
+        self.assertEqual(git(checkout, "rev-parse", "--is-shallow-repository"), "true")
+        worktree = self.repo / "worktrees" / "issue-1087"
+        git(checkout, "worktree", "add", "-q", "-b", "wt/issue-1087", str(worktree), "origin/main")
+        for args in (["config", "user.email", "w@example.invalid"], ["config", "user.name", "w"],
+                     ["commit", "-q", "--allow-empty", "-m", "the worker's commit"]):
+            git(worktree, *args)
+        head = git(worktree, "rev-parse", "HEAD")
+
+        open_pr.push(checkout, "wt/issue-1087", "token-for-tests", url=str(origin))
+
+        self.assertEqual(git(origin, "rev-parse", "refs/heads/wt/issue-1087"), head)
+        self.assertEqual(git(checkout, "rev-parse", "--is-shallow-repository"), "false")
+
+    def test_a_branch_git_drops_from_the_mirror_copy_is_a_named_push_failure(self) -> None:
+        """A copy git refuses while exiting 0 is caught by reading the mirror back: a PushError that names the
+        branch and its head, never the later "src refspec ... does not match any"."""
+        open_pr.push = self.saved[2]
+        real = open_pr._run_git
+
+        def run_git(argv, cwd, env, what, token=""):
+            if what.startswith("copying"):
+                return ""  # the refusal git reports only as a warning
+            return real(argv, cwd, env, what, token)
+
+        with mock.patch.object(open_pr, "_run_git", run_git):
+            with self.assertRaises(open_pr.PushError) as caught:
+                open_pr.push(self.repo, "lane/x", "token-for-tests", url=str(self.repo / "nowhere.git"))
+        self.assertIn("did not reach the push mirror", str(caught.exception))
+        self.assertIn("lane/x", str(caught.exception))
+
+    def test_a_shallow_checkout_that_cannot_be_deepened_is_a_named_push_failure(self) -> None:
+        (self.repo / ".git" / "shallow").write_text(
+            subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"], capture_output=True,
+                           text=True).stdout)
+        open_pr.push = self.saved[2]
+        with self.assertRaises(open_pr.PushError) as caught:
+            open_pr.push(self.repo, "lane/x", "token-for-tests", url=str(self.repo / "nowhere.git"))
+        self.assertIn("is shallow", str(caught.exception))
+
     def server(self, token: str = ""):
         """A local stand-in for a git host that demands basic auth; it records every request and what it got."""
         seen: dict = {"requests": 0, "auth": []}

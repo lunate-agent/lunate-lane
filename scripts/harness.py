@@ -1086,7 +1086,8 @@ def _attempts(card: int) -> pathlib.Path:
 def _read_attempts(path: pathlib.Path) -> dict:
     if not path.exists():
         return {"idle_runs": 0, "parked": False, "reason": "", "detail": "", "reworks": {}, "fixes": {}, "died": "",
-                "fallback": "", "no_ask": 0, "charged": {}, "launch": "", "launch_failures": 0}
+                "fallback": "", "no_ask": 0, "charged": {}, "launch": "", "launch_failures": 0, "push": "",
+                "push_failures": 0}
     try:
         data = json.loads(path.read_text())
         return {"idle_runs": int(data["idle_runs"]), "parked": bool(data["parked"]),
@@ -1095,7 +1096,8 @@ def _read_attempts(path: pathlib.Path) -> dict:
                 "fixes": {str(int(k)): int(v) for k, v in (data.get("fixes") or {}).items()},
                 "died": str(data.get("died") or ""), "fallback": str(data.get("fallback") or ""),
                 "no_ask": int(data.get("no_ask") or 0), "charged": _charged(data.get("charged")),
-                "launch": str(data.get("launch") or ""), "launch_failures": int(data.get("launch_failures") or 0)}
+                "launch": str(data.get("launch") or ""), "launch_failures": int(data.get("launch_failures") or 0),
+                "push": str(data.get("push") or ""), "push_failures": int(data.get("push_failures") or 0)}
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise StateError(f"the attempts record {path} could not be read: {exc}") from exc
 
@@ -1112,7 +1114,8 @@ def _charged(raw) -> dict:
 def _write_attempts(path: pathlib.Path, data: dict) -> None:
     if not data["idle_runs"] and not data["parked"] and not data["reworks"] and not data.get("fixes") \
             and not data["died"] and not data.get("fallback") and not data.get("no_ask") \
-            and not data.get("charged") and not data.get("launch") and not data.get("launch_failures"):
+            and not data.get("charged") and not data.get("launch") and not data.get("launch_failures") \
+            and not data.get("push") and not data.get("push_failures"):
         try:
             path.unlink(missing_ok=True)
         except OSError as exc:
@@ -1254,6 +1257,51 @@ def launch_info() -> dict:
     return found
 
 
+# A push that fails after the worker made its commits (the mirror copy, the push itself: #1087's shallow
+# checkout) is an infra failure too: the commits are in the worktree, the worker did its part. The run is not an
+# idle run — the next run on the same unpushed commits makes no new commit, and is not one either — and the reason
+# is kept for the digest's "push failing: <reason>" until a push succeeds. After PUSH_LIMIT failed pushes in a row
+# the card is parked as "push failing: <reason>", so a broken push frees its WIP slot and its area, as a launch does.
+
+PUSH_LIMIT = 6
+
+
+def note_push_failure(card: int, reason: str, counted_idle: bool, parked_now: bool) -> int:
+    """A run whose commits could not be pushed. `counted_idle`: note_run counted it as an idle run (no new commit
+    in this run) — handed back; `parked_now`: that count parked the card — lifted. Returns the failed pushes in a
+    row, this one included."""
+    path = _attempts(card)
+    data = _read_attempts(path)
+    if counted_idle:
+        data["idle_runs"] = max(0, data["idle_runs"] - 1)
+    if parked_now and data["parked"] and data["reason"] == "idle":
+        data["parked"], data["reason"] = False, ""
+    first = next((line.strip() for line in str(reason).splitlines() if line.strip()), "no reason given")
+    data["push"], data["died"] = first[:DIED_LIMIT], ""
+    data["push_failures"] += 1
+    _write_attempts(path, data)
+    return data["push_failures"]
+
+
+def note_pushed(card: int) -> None:
+    """The run's commits reached GitHub: a push failure is over."""
+    path = _attempts(card)
+    data = _read_attempts(path)
+    if data["push"] or data["push_failures"]:
+        data["push"], data["push_failures"] = "", 0
+        _write_attempts(path, data)
+
+
+def push_info() -> dict:
+    """card -> why its last push failed, for every card whose last push did."""
+    found = {}
+    for path in _listing(common.state_dir("attempts")):
+        data = _read_attempts(path)
+        if data["push"]:
+            found[int(path.stem)] = data["push"]
+    return found
+
+
 def note_death(card: int, reason: str) -> None:
     """A worker run that failed by name (its setup, its push, its finish): the first line of why, for the digest's
     "worker died: <reason>" and `lane.py status`. Cleared when a later run's session reaches its end (note_run)."""
@@ -1275,8 +1323,9 @@ def died_info() -> dict:
 
 
 def park(card: int, reason: str, detail: str = "") -> bool:
-    """Park the card for `reason` ('idle', 'reworks', 'fixes', 'secret', 'person', 'ready', 'launch'), with the words
-    a person reads in the digest (`detail`, for 'person', 'ready' and 'launch'). Returns whether it was parked just now."""
+    """Park the card for `reason` ('idle', 'reworks', 'fixes', 'secret', 'person', 'ready', 'launch', 'push'), with
+    the words a person reads in the digest (`detail`, for 'person', 'ready', 'launch' and 'push'). Returns whether it
+    was parked just now."""
     path = _attempts(card)
     data = _read_attempts(path)
     if data["parked"]:
@@ -1435,7 +1484,8 @@ def lane_code() -> dict:
 PARKED_WHY = {"idle": "runs with no new commit", "reworks": "rework rounds used up",
               "fixes": "fix reworks used up",
               "secret": "secret-shaped text in a push", "person": "needs a person",
-              "ready": "CI never ran it as ready", "manual": "parked by hand", "launch": "launch failing"}
+              "ready": "CI never ran it as ready", "manual": "parked by hand", "launch": "launch failing",
+              "push": "push failing"}
 
 
 def parked_line(why) -> str:

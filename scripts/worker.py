@@ -630,9 +630,15 @@ def finish(cfg: common.Config, number: int, worktree: pathlib.Path, outcome: har
         found.append(f"the worker ended on `{empty}`, which asks a person for nothing — no reason to stop: finish "
                      "the card, or name exactly what a person must decide or supply")
     idle, parked_now = harness.note_run(number, common.wt_git(cfg, worktree, "rev-parse", "HEAD") != start_head)
-    if idle:
+    commits = dispatch_card._count(cfg.checkout, f"wt/issue-{number}")
+    if idle and commits and harness.attempts(number)["push"]:
+        # an earlier run's commits never reached GitHub: this run had nothing new to add, and whether it is idle
+        # is settled by the push below (a failure hands the count back: note_push_failure)
+        common.log(job, f"no new commit, on {commits} commit(s) an earlier push could not deliver — idle run "
+                        f"{idle} of {harness.IDLE_RUN_LIMIT} unless the push fails again")
+    elif idle:
         common.log(job, f"no new commit — idle run {idle} of {harness.IDLE_RUN_LIMIT}")
-    if dispatch_card._count(cfg.checkout, f"wt/issue-{number}") == 0:
+    if commits == 0:
         common.log(job, "the session ended with no commits — no pull request. " + "; ".join(found))
         if person is not None:
             park_for_person(cfg, number, number, person)
@@ -670,6 +676,8 @@ def finish(cfg: common.Config, number: int, worktree: pathlib.Path, outcome: har
         common.log(job, f"#{exc.number} — {not_ready}")
         found.append(not_ready)
         result = {"number": exc.number, "auto_merge": "not armed"}
+    except open_pr.PushError as exc:
+        return push_failed(cfg, number, rework_pr_of(cfg, number), str(exc), bool(idle), parked_now, job)
     except open_pr.SecretFound as exc:
         # nothing was pushed; the card stops here until a person looks (#12). The kind, never the value.
         common.log(job, f"secret scan: {exc}")
@@ -678,6 +686,7 @@ def finish(cfg: common.Config, number: int, worktree: pathlib.Path, outcome: har
                  detail=f"the secret scan before the push found something shaped like a {exc.kind} in the "
                         f"{exc.location}; nothing was pushed, and the worktree is kept until the card is unparked")
         return 1
+    harness.note_pushed(number)
     head = common.wt_git(cfg, worktree, "rev-parse", "HEAD")[:9]
     lines = [f"**Worker session** on `{cfg.worker_model}` at `{head}`, {outcome.elapsed // 60} min."]
     if not_ready:
@@ -758,6 +767,8 @@ PARK_ADVICE = {
              "check that CI starts a run that sees it as ready",
     "launch": "fix what the reason names on the lane host (another worktree holding the branch, a fetch that "
               "fails), then unpark it",
+    "push": "fix what the reason names on the lane host (the checkout, the push mirror, the token); the commits "
+            "are in the card's worktree and the next run pushes them — then unpark it",
 }
 
 
@@ -783,6 +794,23 @@ def park(cfg: common.Config, card: int, target: int, why: str, n: int = 0, detai
              "fixes": f"after {n} fix reworks"}.get(why, f"({why})")
     common.log(f"worker-{card}", f"parked {label} — commented on #{target}")
     parked.flag(cfg, card, target if target != card else None, job=f"worker-{card}")
+
+
+def push_failed(cfg: common.Config, card: int, rework_pr: int | None, reason: str, counted_idle: bool,
+                parked_now: bool, job: str) -> int:
+    """The worker's commits could not be pushed (#1087): an infra failure, not an idle run and not a death. The
+    commits stay in the worktree for the next run's push; after PUSH_LIMIT in a row the card is parked as
+    "push failing: <reason>"."""
+    n = harness.note_push_failure(card, reason, counted_idle, parked_now)
+    common.log(job, f"PUSH FAILED ({n} in a row, cap: {harness.PUSH_LIMIT}) — the commits stay in the worktree; "
+                    f"not counted as an idle run: push failing: {reason}")
+    if n >= harness.PUSH_LIMIT:
+        first = harness.attempts(card)["push"]
+        if harness.park(card, "push", first):
+            common.log(job, f"parked after {n} push failures in a row — push failing: {first}")
+            park(cfg, card, rework_pr or card, "push",
+                 detail=f"{n} pushes in a row failed after the worker made its commits — push failing: {first}")
+    return 1
 
 
 def park_launch(cfg: common.Config | None, card: int, rework_pr: int | None, n: int, job: str) -> None:
