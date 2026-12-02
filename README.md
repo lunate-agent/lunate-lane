@@ -185,7 +185,13 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
      card's edit history; an entry's date has no time of day) after the pull request's head commit, the pull
      request is due for a rework that carries it out — approved and green or not. It is not enqueued, armed
      auto-merge is turned off, and the rework brief quotes the entry (#839 would have merged without #624's
-     newest decision).
+     newest decision). A standing review by the reviewer bot on the head, submitted after the entry appeared, has
+     read it (its brief carries the Decisions): no rework for that entry then.
+   - **a dismissed verdict is reviewed again, not reworked**: when the newest review on the pull request is the
+     reviewer bot's, dismissed, at the current head, with nothing after it (a maintainer withdrew the verdict,
+     usually with a Decision), the next step is a review: the feeder launches no worker (#1089: three reworks
+     with nothing to change parked the card as idle), marks a draft ready with auto-merge off, and the review tick
+     reviews the head. A conflict or a red check still goes to a worker; a new commit is the ordinary rule again.
      If the worker armed auto-merge on it (it does when it marks a pull request ready), GitHub's auto-merge
      usually gets there first: it enqueues the pull request the moment it reads APPROVED, and the timeline
      attributes the `added_to_merge_queue` to the arming identity, `lunate-worker` — with no feeder log line,

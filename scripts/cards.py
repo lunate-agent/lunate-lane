@@ -29,7 +29,7 @@ import json
 import pathlib
 
 from scripts.common import ConfigError
-from scripts.github import Card, Pull, needs_person, stuck_reason, verdict, waits_line
+from scripts.github import Card, Pull, needs_person, review_due_after_dismissal, stuck_reason, verdict, waits_line
 
 ORPHANED = "orphaned draft"
 PERSON = "needs a person: "
@@ -96,6 +96,11 @@ def rework_reason(p: Pull, reviewer_app: str, required: frozenset = frozenset(),
                   and r.state == "CHANGES_REQUESTED"]
         person = needs_person(bodies[-1]) if bodies else None
         return PERSON + person if person else "changes requested"
+    if p.state == "OPEN" and review_due_after_dismissal(p, reviewer_app):
+        # its verdict was withdrawn and nothing was pushed since: a review is next, not a worker (#1089: three reworks
+        # with nothing to change parked it as idle). A conflict or a red check is still a worker's; a draft is marked
+        # ready by the feeder (`ready_for_review`), never relaunched as orphaned.
+        return stuck_reason(p, required, reviewer_app, reran)
     if p.state == "OPEN" and p.decided_after:  # approved and green or not: the card's newest Decision comes first
         return DECIDED + p.decided_after
     stuck = stuck_reason(p, required, reviewer_app, reran)
@@ -145,6 +150,11 @@ def plan(*, cards: list[Card], open_pulls: list[Pull], worker_pulls: list[Pull],
     taken = {n for p in open_pulls for n in (p.card, *p.cards) if n is not None} | set(running)
 
     reasons = {p.number: rework_reason(p, rules.reviewer_app, required, reran) for p in worker_pulls}
+    for p in worker_pulls:
+        if p.state == "OPEN" and reasons[p.number] is None and review_due_after_dismissal(p, rules.reviewer_app) \
+                and p.card not in parked:
+            notes.append(f"#{p.number}: its review at {p.head[:8]} was dismissed and nothing came after — due for a "
+                         "review, not a rework" + (" (marked ready for it)" if p.draft else ""))
     for p in worker_pulls:  # a draft whose card waits on an open issue resumes when that closes, not before
         if reasons[p.number] == ORPHANED and p.waits_on and p.card not in running and p.card not in parked:
             reasons[p.number] = None

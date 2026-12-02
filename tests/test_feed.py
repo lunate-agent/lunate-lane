@@ -970,6 +970,86 @@ class Shape839Tests(unittest.TestCase):
         self.assertIn("has a Decision newer than 64a8aec7", self.log())
 
 
+class Shape1089Tests(unittest.TestCase):
+    """#1092 (card #1089), 2026-12-02. lunate-reviewer asked for changes at a62038957 (08:36Z); the maintainer
+    recorded a binding Decision that the change is not to be made and dismissed the review. Nothing changed after
+    that, but the Decision was newer than the head commit, so the feeder sent #1092 back to a worker three times
+    (21:30, 21:40, 21:50): each session had nothing to change, made no commit, and the card parked as idle. With
+    the newest verdict dismissed and no newer review, the next step is a review, not a rework."""
+
+    HEAD = "a6203895700"
+    DECISION = ("- **2026-12-02 (maintainer, binding):** the stale **Purpose** line in the doc-search spec stands, "
+                "and the review's one blocking item is withdrawn")
+
+    def setUp(self) -> None:
+        FeedTests.setUp(self)
+        self.addCleanup(FeedTests.tearDown, self)
+        from scripts import open_pr
+        self.settled = []
+        for patch in (mock.patch.object(github, "newer_decision", return_value=self.DECISION),
+                      mock.patch.object(open_pr, "_worker_token", return_value="t"),
+                      mock.patch.object(open_pr, "_settle", side_effect=lambda *a, **k: self.settled.append((a, k)))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        github.milestone_cards.return_value = [card(1089, "area/process")]
+        github.open_pulls.return_value = [pull(1092, 1089, head=self.HEAD)]
+
+    def shape(self, *reviews, **over):
+        from scripts.github import Review
+        dismissed = Review("lunate-reviewer", "DISMISSED", self.HEAD, "blocking: the Purpose line", 5911,
+                           "2026-12-02T08:36:44Z")
+        values = dict(head=self.HEAD, node_id="PR_1092", reviews=(dismissed, *reviews), draft=True,
+                      committed="2026-12-02T08:20:00Z", review_decision="REVIEW_REQUIRED")
+        values.update(over)
+        github.pull.return_value = pull(1092, 1089, **values)
+        return github.pull.return_value
+
+    def log(self):
+        return (self.state.cfg.state / "logs" / "feed.log").read_text()
+
+    def test_a_dismissed_verdict_with_no_new_commit_is_due_for_review_and_no_rework_is_launched(self) -> None:
+        from scripts import review as review_job
+        p = self.shape()
+        self.assertTrue(github.review_due_after_dismissal(p, "lunate-reviewer"))
+        for _ in range(3):  # each tick: never a worker, so never an idle run and never the idle park
+            self.assertEqual(feed.main(), 0)
+        self.assertEqual(self.started, [])
+        self.assertEqual(harness.idle_runs(1089), 0)
+        self.assertEqual(harness.parked_cards(), frozenset())
+        (args, kwargs), *_ = self.settled  # the draft is marked ready, auto-merge off, for the review tick
+        self.assertEqual((args[1], args[2], args[3], args[5], kwargs), (1092, "PR_1092", False, self.HEAD,
+                                                                         {"ready_only": True}))
+        self.assertIn("#1092: its review at a6203895 was dismissed and nothing came after — due for a review, not a "
+                      "rework (marked ready for it)", self.log())
+        self.assertIn("marked #1092 ready for review at a6203895 (its verdict was dismissed, nothing newer), "
+                      "auto-merge off", self.log())
+        ready = self.shape(draft=False)
+        self.assertIsNone(review_job.skip_reason(ready, REQUIRED, {}, "lunate-reviewer"), "the review is due")
+
+    def test_a_ready_one_is_left_for_the_review_tick_without_marking_anything(self) -> None:
+        self.shape(draft=False)
+        self.assertEqual(feed.main(), 0)
+        self.assertEqual((self.started, self.settled), ([], []))
+
+    def test_a_commit_after_the_dismissed_review_is_the_ordinary_rule_again(self) -> None:
+        p = self.shape(head="b" * 11)  # the dismissed review is on the older head
+        github.open_pulls.return_value = [p]
+        self.assertFalse(github.review_due_after_dismissal(p, "lunate-reviewer"))
+        self.assertEqual(feed.main(), 0)
+        self.assertEqual([(l.card, l.rework_pr) for l in self.started], [(1089, 1092)])
+        self.assertTrue(self.started[0].reason.startswith("a Decision newer than its last commit"))
+
+    def test_a_conflict_still_goes_to_a_worker(self) -> None:
+        self.shape(draft=False, mergeable="CONFLICTING")
+        self.assertEqual(feed.main(), 0)
+        self.assertEqual([(l.card, l.rework_pr, l.reason) for l in self.started], [(1089, 1092, github.CONFLICT)])
+
+    def test_a_persons_review_after_the_dismissal_is_newer_so_the_rule_does_not_apply(self) -> None:
+        from scripts.github import Review
+        p = self.shape(Review("wdaniel1993", "COMMENTED", self.HEAD, "see the Decision", 5912, "2026-12-02T20:40:00Z"))
+        self.assertFalse(github.review_due_after_dismissal(p, "lunate-reviewer"))
+
+
 class ParkedNotEnqueuedTests(unittest.TestCase):
     def test_856_approved_green_and_ready_but_its_card_parked_is_never_enqueued(self) -> None:
         FeedTests.setUp(self)

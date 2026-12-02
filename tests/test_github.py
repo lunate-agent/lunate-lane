@@ -986,6 +986,24 @@ class NewerDecisionTests(unittest.TestCase):
                              "a rework committed after it carries it")
             self.assertEqual(github.newer_decision(CFG, pull(839, None, committed="2026-11-14T07:06:48Z")), "")
 
+    def test_a_bot_review_written_after_the_decision_appeared_has_read_it(self) -> None:
+        """#1089: the review a dismissal makes due must not be followed by the same Decision's rework. A standing
+        bot review on the head, submitted after the Decision appeared, read it (its brief carries the Decisions);
+        a dismissed one, one on an older head, or a person's does not count."""
+        from scripts.github import Review
+        after = "2026-11-14T13:00:00Z"
+        with mock.patch.object(common, "graphql", return_value=self.card_624()):
+            for state in ("APPROVED", "CHANGES_REQUESTED"):
+                p = pull(839, 624, head="h1", committed="2026-11-14T07:06:48Z",
+                         reviews=[Review("lunate-reviewer", state, "h1", "", 1, after)])
+                self.assertEqual(github.newer_decision(CFG, p), "", state)
+            for review_ in (Review("lunate-reviewer", "DISMISSED", "h1", "", 1, after),
+                            Review("lunate-reviewer", "APPROVED", "h0", "", 1, after),
+                            Review("wdaniel1993", "APPROVED", "h1", "", 1, after),
+                            Review("lunate-reviewer", "APPROVED", "h1", "", 1, "2026-11-14T12:00:00Z")):
+                p = pull(839, 624, head="h1", committed="2026-11-14T07:06:48Z", reviews=[review_])
+                self.assertEqual(github.newer_decision(CFG, p), self.D3, review_)
+
     def test_an_entry_in_no_recorded_edit_dates_from_the_cards_creation_and_too_many_edits_is_a_refusal(self) -> None:
         body = "## Decisions\n\n- 2026-11-01: from the start\n\n## Next\n\n- 2026-11-02: not a decision\n"
         with mock.patch.object(common, "graphql", return_value=self.answer(body, [])):
