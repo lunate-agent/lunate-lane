@@ -897,7 +897,7 @@ class Shape839Tests(unittest.TestCase):
         for patch in (mock.patch.object(identity, "installation_token", return_value="t"),
                       mock.patch.object(common, "rest", side_effect=self.rest),
                       mock.patch.object(github, "can_write", return_value=True),
-                      mock.patch.object(github, "newer_decision", return_value=""),
+                      mock.patch.object(github, "decision_trigger", return_value=("", "")),
                       mock.patch.object(open_pr, "enqueue", return_value={"state": "QUEUED", "position": 1}),
                       mock.patch.object(open_pr, "disarm")):
             patch.start()
@@ -961,7 +961,7 @@ class Shape839Tests(unittest.TestCase):
         self.shape(auto_merge=True)  # approved, green, clean, armed: it would have merged
         newest = ("- 2026-11-14 (afternoon): The rerun is done and verified: rerun-624-bosgame-2 on Bosgame, 20/20 "
                   "resolved counts reconciled with their report.json.")
-        github.newer_decision.return_value = newest
+        github.decision_trigger.return_value = (newest, "")
         self.assertEqual(feed.main(), 0)
         self.open_pr.enqueue.assert_not_called()
         self.open_pr.disarm.assert_called_once_with(839, "PR_839")
@@ -986,7 +986,7 @@ class Shape1089Tests(unittest.TestCase):
         self.addCleanup(FeedTests.tearDown, self)
         from scripts import open_pr
         self.settled = []
-        for patch in (mock.patch.object(github, "newer_decision", return_value=self.DECISION),
+        for patch in (mock.patch.object(github, "decision_trigger", return_value=(self.DECISION, "")),
                       mock.patch.object(open_pr, "_worker_token", return_value="t"),
                       mock.patch.object(open_pr, "_settle", side_effect=lambda *a, **k: self.settled.append((a, k)))):
             patch.start()
@@ -1051,7 +1051,7 @@ class Shape1089Tests(unittest.TestCase):
         from scripts.github import Review
         approved = Review("lunate-reviewer", "APPROVED", self.HEAD, "approve", 5913, "2026-12-02T21:39:59Z")
         p = self.shape(approved)
-        github.newer_decision.return_value = ""  # the approval was submitted after it appeared (test_github)
+        github.decision_trigger.return_value = ("", "")  # the approval was submitted after it appeared (test_github)
         self.assertEqual(github.ready_without_worker(p, "lunate-reviewer"), "approved at a6203895")
         self.assertEqual(feed.main(), 0)
         self.assertEqual(self.started, [])
@@ -1061,7 +1061,7 @@ class Shape1089Tests(unittest.TestCase):
     def test_a_draft_with_no_verdict_at_its_head_is_still_an_orphan(self) -> None:
         p = self.shape(reviews=())
         self.assertEqual(github.ready_without_worker(p, "lunate-reviewer"), "")
-        github.newer_decision.return_value = ""
+        github.decision_trigger.return_value = ("", "")
         self.assertEqual(feed.main(), 0)
         self.assertEqual([(l.card, l.reason) for l in self.started], [(1089, "orphaned draft")])
         self.assertEqual(self.settled, [])
@@ -1070,6 +1070,57 @@ class Shape1089Tests(unittest.TestCase):
         from scripts.github import Review
         p = self.shape(Review("wdaniel1993", "COMMENTED", self.HEAD, "see the Decision", 5912, "2026-12-02T20:40:00Z"))
         self.assertFalse(github.review_due_after_dismissal(p, "lunate-reviewer"))
+
+
+class DecisionApproval96Tests(unittest.TestCase):
+    """lunate-lane#96, from #1089 (2026-12-02): the Decision "the Purpose line stands" asked for no change, but it
+    was newer than #1092's head commit, so the feeder sent the approved pull request back to a worker; with nothing
+    to do each run made no commit and the card parked as idle. A Decision is handled once the head carries an
+    approval newer than it: no rework, and the run log names the approval. With no approval after it, it reworks."""
+
+    HEAD = "a6203895700"
+    DECISION = "- 2026-12-02 (maintainer, binding): the stale Purpose line in the doc-search spec stands"
+
+    def setUp(self) -> None:
+        FeedTests.setUp(self)
+        self.addCleanup(FeedTests.tearDown, self)
+        from scripts import open_pr
+        for patch in (mock.patch.object(github, "decision_times", return_value=[(self.DECISION, "2026-12-02T20:30:00Z")]),
+                      mock.patch.object(open_pr, "enqueue", return_value={"state": "QUEUED", "position": 1}),
+                      mock.patch.object(open_pr, "disarm")):
+            patch.start()
+            self.addCleanup(patch.stop)
+        github.milestone_cards.return_value = [card(1089, "area/process")]
+        github.open_pulls.return_value = [pull(1092, 1089, head=self.HEAD)]
+
+    def shape(self, *reviews, **over):
+        github.pull.return_value = pull(1092, 1089, head=self.HEAD, node_id="PR_1092", reviews=reviews,
+                                        committed="2026-12-02T08:20:00Z", **over)
+
+    def log(self):
+        return (self.state.cfg.state / "logs" / "feed.log").read_text()
+
+    def test_a_decision_with_a_newer_approval_launches_no_rework_and_parks_nothing(self) -> None:
+        from scripts.github import Review
+        self.shape(Review("lunate-reviewer", "DISMISSED", self.HEAD, "blocking", 5911, "2026-12-02T08:36:44Z"),
+                   Review("lunate-reviewer", "APPROVED", self.HEAD, "approve", 5913, "2026-12-02T21:39:59Z"),
+                   in_queue=True, auto_merge=True)
+        for _ in range(3):
+            self.assertEqual(feed.main(), 0)
+        self.assertEqual(self.started, [])
+        self.assertEqual((harness.idle_runs(1089), harness.parked_cards()), (0, frozenset()))
+        from scripts import open_pr
+        open_pr.disarm.assert_not_called()  # left in the merge queue
+        self.assertIn("#1092: its Decision needs no rework — approved at 2026-12-02T21:39:59Z by lunate-reviewer, "
+                      "after - 2026-12-02 (maintainer, binding)", self.log())
+
+    def test_a_decision_with_no_approval_after_it_still_reworks(self) -> None:
+        from scripts.github import Review
+        self.shape(Review("lunate-reviewer", "APPROVED", self.HEAD, "approve", 5910, "2026-12-02T09:00:00Z"))
+        self.assertEqual(feed.main(), 0)
+        self.assertEqual([(l.card, l.rework_pr) for l in self.started], [(1089, 1092)])
+        self.assertTrue(self.started[0].reason.startswith("a Decision newer than its last commit: " + self.DECISION))
+        self.assertNotIn("needs no rework", self.log())
 
 
 class ParkedNotEnqueuedTests(unittest.TestCase):
