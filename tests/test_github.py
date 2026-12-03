@@ -945,6 +945,64 @@ class QueueEjectionTests(unittest.TestCase):
         with self.gh(43474820240):  # pr-82 is a prefix of pr-824's branch, not its own
             self.assertEqual(github.queue_run(CFG, 82, "2026-11-13T18:11:07Z"), None)
 
+    RUN_1095 = [{"id": 47191772435, "name": "CI", "created_at": "2026-12-03T20:03:27Z",
+                 "head_branch": "gh-readonly-queue/main/pr-1095-01860e810aaa706f3fec1bb1fd199bd792eb75d2"}]
+    LOG_1095 = (FIXTURES / "job-144559143201-1095-verify-3of4.log").read_text()
+
+    def with_log(self, log):
+        """`common.gh` answers the job log request with `log` (a GhError to raise it) and the run listing as before."""
+        listing = self.gh(47191772435, runs=self.RUN_1095)
+        tsv = "T\t1\n" + "".join(f"{r['id']}\t{r['name']}\t{r['head_branch']}\t{r['created_at']}\n" for r in self.RUN_1095)
+
+        def gh(*args, **kwargs):
+            self.calls.append(args)
+            if args[:1] == ("api",) and str(args[1]).endswith("/logs"):
+                if isinstance(log, Exception):
+                    raise log
+                return log
+            return tsv
+
+        return listing, mock.patch.object(common, "gh", side_effect=gh)
+
+    def classify_1095(self, log):
+        listing, logs = self.with_log(log)
+        with listing, logs:
+            return github.queue_ejection(CFG, 1095, "failed_checks", "2026-12-03T20:13:08Z", "MERGEABLE")
+
+    def test_1095_a_docker_hub_tls_timeout_in_the_failing_step_is_infra(self) -> None:
+        """#1095, 2026-12-03: verify 3/4 failed at `Pull the container end-to-end image (Linux)` — `docker pull
+        ubuntu:24.04` got `TLS handshake timeout` from auth.docker.io. It was reworked as a real failure; the rework
+        had nothing to change and parked the card. It is infra: re-enqueued, under the per-head cap."""
+        e = self.classify_1095(self.LOG_1095)
+        self.assertEqual((e.kind, e.run_id), ("infra", 47191772435))
+        self.assertEqual(e.why, "verify (ubuntu-latest, 3/4) failed at Pull the container end-to-end image (Linux) on "
+                                "the network (TLS handshake timeout) in merge_group run 47191772435")
+        self.assertIn(("api", f"repos/{CFG.slug}/actions/jobs/144559143201/logs"), self.calls)
+
+    def test_a_failing_step_with_no_network_error_is_still_real(self) -> None:
+        log = self.LOG_1095.replace('failed to authorize: failed to fetch oauth token: Post "https://auth.docker.io/'
+                                    'token": net/http: TLS handshake timeout', "manifest unknown")
+        self.assertNotEqual(log, self.LOG_1095)
+        e = self.classify_1095(log)
+        self.assertEqual((e.kind, e.job, e.steps), ("real", "verify (ubuntu-latest, 3/4)",
+                                                    ("Pull the container end-to-end image (Linux)",)))
+
+    def test_a_network_error_outside_the_failing_steps_last_lines_is_not_read(self) -> None:
+        """A test that prints `connection refused` and then fails an assertion is a real failure: only the failing
+        step's last lines before its `##[error]` are read."""
+        log = ("2026-12-03T20:00:00Z ##[group]Run dotnet test\n2026-12-03T20:00:01Z connection refused (expected)\n"
+               + "".join(f"2026-12-03T20:00:02Z   at Test.Line{i}\n" for i in range(github.STEP_TAIL + 2))
+               + "2026-12-03T20:00:03Z Assert.Equal() Failure\n2026-12-03T20:00:04Z ##[error]Process completed with "
+               "exit code 1.\n")
+        self.assertEqual(self.classify_1095(log).kind, "real")
+        earlier_step = ("2026-12-03T20:00:00Z ##[group]Run restore\n2026-12-03T20:00:01Z TLS handshake timeout, retried\n"
+                        "2026-12-03T20:00:02Z ##[group]Run dotnet test\n2026-12-03T20:00:03Z Assert.Equal() Failure\n"
+                        "2026-12-03T20:00:04Z ##[error]Process completed with exit code 1.\n")
+        self.assertEqual(self.classify_1095(earlier_step).kind, "real", "another step's output is not this step's")
+
+    def test_an_unreadable_job_log_keeps_it_real(self) -> None:
+        self.assertEqual(self.classify_1095(GhError("HTTP 410: logs expired")).kind, "real")
+
     def test_an_incomplete_listing_is_refused(self) -> None:
         listing = json.loads((FIXTURES / "merge-group-runs-2026-11-13.json").read_text())
         with mock.patch.object(common, "gh", return_value=f"T\t{listing['total_count'] + 1}\n"), \
