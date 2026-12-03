@@ -59,7 +59,8 @@ def skip_reason(p: github.Pull, required: frozenset, running: dict, reviewer: st
     checks = github.check_state(p, required)
     if checks != "green":
         return f"required checks are {checks}"
-    if not rereview and github.reviewer_verdict(p, reviewer) is not None:
+    # a rework for a Decision that ended with no commit: the verdict on this head predates the Decision
+    if not rereview and github.reviewer_verdict(p, reviewer) is not None and not github.decision_review_due(p, reviewer):
         return f"already reviewed at {p.head[:8]}"
     person = github.person_approved(p, reviewer)
     if person:  # the bot's review was dismissed and a person approved: reviewing again would overrule them
@@ -91,7 +92,7 @@ def due(cfg: common.Config) -> list[github.Pull]:
     for summary in pulls:
         if summary.author != cfg.worker_app:
             continue
-        p = github.pull(cfg, summary.number)
+        p = harness.with_decision(github.pull(cfg, summary.number))
         reason = skip_reason(p, required, running, cfg.reviewer_app, pulls, parked=parked)
         if reason:
             common.log(JOB, f"#{p.number} skipped — {reason}")

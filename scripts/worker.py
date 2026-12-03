@@ -212,13 +212,15 @@ def rework_findings(cfg: common.Config, pr: int, worktree: pathlib.Path | None =
     return rework_brief(cfg, pr, worktree)[0]
 
 
-def rework_brief(cfg: common.Config, pr: int, worktree: pathlib.Path | None = None) -> tuple[str, bool]:
+def rework_brief(cfg: common.Config, pr: int, worktree: pathlib.Path | None = None) -> tuple[str, bool, str]:
     """Everything that sends this pull request back, read now: the reviewer's request for changes on the head,
     the failing checks with their log tails, the conflicting files, the merge queue's removal (#8), and for an
     orphaned draft what its last run reported. None of them is a refusal to rework.
 
-    Returns (findings, resume): `resume` is True when the only reason is an orphaned draft — the run may then end
-    with no new commit if the work is already complete (it still counts as an idle run)."""
+    Returns (findings, resume, decision): `resume` is True when the only reason is an orphaned draft — the run may
+    then end with no new commit if the work is already complete (it still counts as an idle run). `decision` is the
+    card's newest Decision when it is the only thing to act on (an orphaned draft aside): a run that ends cleanly
+    with no commit has found it asks for no change (`note_decision_handled`)."""
     p = github.pull(cfg, pr)
     if p.state != "OPEN":
         raise LaneError(f"#{pr} is {p.state.lower()} — nothing to rework")
@@ -273,6 +275,7 @@ def rework_brief(cfg: common.Config, pr: int, worktree: pathlib.Path | None = No
         sections.append(f"### It is {stuck}\n\nThe merge queue tests the branch together with what lands before "
                         f"it. Merge `origin/{cfg.base}`, find what breaks in combination, and fix it.")
     resume = False
+    decision = newer if newer and len(sections) == 1 else ""  # nothing but the Decision's own section
     if p.draft:
         resume = not sections and not newer
         report = github.worker_report(cfg, pr)
@@ -287,7 +290,7 @@ def rework_brief(cfg: common.Config, pr: int, worktree: pathlib.Path | None = No
     if not sections:
         raise LaneError(f"#{pr} has no request for changes on its head {p.head[:8]}, is not stuck and is not a "
                         "draft — nothing to rework")
-    return "\n\n".join(sections), resume
+    return "\n\n".join(sections), resume, decision
 
 
 def brief(cfg: common.Config, issue: dict, worktree: pathlib.Path, pr: int | None, findings: str,
@@ -489,7 +492,8 @@ def drive(cfg: common.Config, number: int, rework_pr: int | None) -> int:
     if rework_pr:  # exactly the pull request's head: no leftovers of an earlier round, no local-only commits
         start_at_head(cfg, worktree, number, rework_pr, job)
     issue = dispatch_card.card(cfg.checkout, number)
-    findings, resume = rework_brief(cfg, rework_pr, worktree) if rework_pr else ("", False)
+    findings, resume, decision = rework_brief(cfg, rework_pr, worktree) if rework_pr else ("", False, "")
+    launched = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())  # Decisions after this are not handled by this run
     if rework_pr:
         # back to draft before the session: CI's heavy legs and the reviewer wait for the clean finish (#5)
         open_pr.return_to_draft(f"wt/issue-{number}", rework_pr)
@@ -571,7 +575,8 @@ def drive(cfg: common.Config, number: int, rework_pr: int | None) -> int:
     harness.note_session_stat(harness=use, card=number, pr=rework_pr or opened["pr"], kind=kind,
                               new_commit=new_commit, spend=spend, rc=outcome.rc, stalled=outcome.stalled,
                               model=cfg.worker_model)
-    return finish(cfg, number, worktree, outcome, start_head, session_log, resume, failing)
+    return finish(cfg, number, worktree, outcome, start_head, session_log, resume, failing,
+                  decided=(rework_pr, decision, launched) if decision else None)
 
 
 def harness_for(cfg: common.Config, number: int, issue: dict, job: str) -> str:
@@ -605,7 +610,10 @@ def person_reason(cfg: common.Config, report: str) -> str | None:
 
 
 def finish(cfg: common.Config, number: int, worktree: pathlib.Path, outcome: harness.Outcome, start_head: str,
-           session_log: pathlib.Path, resume: bool = False, build_failing: list | None = None) -> int:
+           session_log: pathlib.Path, resume: bool = False, build_failing: list | None = None,
+           decided: tuple | None = None) -> int:
+    """`decided` is (pull request, Decision, launch time) for a rework whose only reason was the card's newest
+    Decision: a clean end with no commit records it handled (`decision_no_change`)."""
     job = f"worker-{number}"
     if build_failing:  # nothing is pushed; the run counts as idle (its count was taken at launch, never reset here)
         idle, parked_now = harness.note_run(number, False)
@@ -615,7 +623,7 @@ def finish(cfg: common.Config, number: int, worktree: pathlib.Path, outcome: har
         if parked_now:
             park(cfg, number, rework_pr_of(cfg, number) or number, "idle", idle)
         return 1
-    found = problems(cfg, outcome, worktree, start_head, resume)
+    found = problems(cfg, outcome, worktree, start_head, resume or bool(decided))
     try:  # read before the push, for its NEEDS-PERSON; an unreadable log never holds the commits back
         report = harness.last_text(session_log).strip() or "(the session left no final message)"
     except harness.HarnessError as exc:
@@ -629,6 +637,9 @@ def finish(cfg: common.Config, number: int, worktree: pathlib.Path, outcome: har
     elif empty is not None:
         found.append(f"the worker ended on `{empty}`, which asks a person for nothing — no reason to stop: finish "
                      "the card, or name exactly what a person must decide or supply")
+    if decided and not found and person is None and empty is None \
+            and common.wt_git(cfg, worktree, "rev-parse", "HEAD") == start_head:
+        return decision_no_change(cfg, number, worktree, outcome, report, decided)
     idle, parked_now = harness.note_run(number, common.wt_git(cfg, worktree, "rev-parse", "HEAD") != start_head)
     commits = dispatch_card._count(cfg.checkout, f"wt/issue-{number}")
     if idle and commits and harness.attempts(number)["push"]:
@@ -721,6 +732,33 @@ def finish(cfg: common.Config, number: int, worktree: pathlib.Path, outcome: har
     elif parked_now:
         park(cfg, number, result["number"], "idle", idle)
     return 1 if found else 0
+
+
+def decision_no_change(cfg: common.Config, number: int, worktree: pathlib.Path, outcome: harness.Outcome,
+                       report: str, decided: tuple) -> int:
+    """A rework launched only for the card's newest Decision ended cleanly with no commit: the Decision asks for no
+    change (#1089: "the Purpose line stands", three such reworks in a row parked the card as idle). The Decision is
+    handled at this head — it never triggers another rework there — and a review is due: the pull request is marked
+    ready, not armed, and the reviewer bot reviews the head again (`github.decision_review_due`)."""
+    job = f"worker-{number}"
+    pr, decision, launched = decided
+    head = common.wt_git(cfg, worktree, "rev-parse", "HEAD")
+    harness.note_decision_handled(number, pr, head, launched)
+    common.log(job, f"no new commit on #{pr}: the Decision asks for no change — handled at {head[:9]}, not an idle "
+                    f"run; a review is due ({decision[:120]})")
+    p = github.pull(cfg, pr)
+    open_pr._settle(open_pr._worker_token(), pr, p.node_id, False, cfg.base, head, ready_only=True)
+    report, kinds = secret_scan.redact(report, (harness.read_credential(cfg),))
+    for kind in kinds:
+        common.log(job, f"the session's final message holds something shaped like a {kind} — redacted before "
+                        "posting")
+    open_pr.comment(pr, "\n".join([
+        f"**Worker session** on `{cfg.worker_model}` at `{head[:9]}`, {outcome.elapsed // 60} min.",
+        f"**No change for the Decision:** the session made no commit — the card's newest Decision asks for none. "
+        f"It is handled at `{head[:9]}`; marked ready for a review, auto-merge not armed.",
+        "\n" + report])[:COMMENT_LIMIT])
+    common.log(job, f"#{pr} marked ready at {head[:9]} for a review, auto-merge off")
+    return 0
 
 
 STOPPED_TAIL = 2000  # how much of a stopped session's last output goes to the worker log

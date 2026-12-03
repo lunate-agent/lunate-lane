@@ -49,7 +49,7 @@ def decide_all(cfg: common.Config) -> tuple[list[cards.Launch], list[str], list[
     running = harness.running_workers()
     milestone = github.milestone_cards(cfg)
     pulls = github.open_pulls(cfg)
-    worker_pulls = [github.pull(cfg, p.number) for p in pulls if p.author == cfg.worker_app]
+    worker_pulls = [harness.with_decision(github.pull(cfg, p.number)) for p in pulls if p.author == cfg.worker_app]
     # the card's newest Decision, when it came after the head commit: a rework, never an enqueue first (#839)
     worker_pulls = [dataclasses.replace(p, decided_after=github.newer_decision(cfg, p))
                     if p.state == "OPEN" and p.card is not None and p.card not in running else p for p in worker_pulls]

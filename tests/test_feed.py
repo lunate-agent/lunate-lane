@@ -1072,6 +1072,68 @@ class Shape1089Tests(unittest.TestCase):
         self.assertFalse(github.review_due_after_dismissal(p, "lunate-reviewer"))
 
 
+class DecisionNoChange1089Tests(unittest.TestCase):
+    """#1089, second half: the Decision "the Purpose line stands" is newer than #1092's head and the bot's standing
+    approval. Before: a rework every tick, each with no commit, until the idle park. Now: the first such rework ends
+    with no commit and records the Decision handled at the head (`worker.decision_no_change`); from then on the
+    feeder launches no rework for it and does not enqueue on the older approval — a review is due — and once the
+    bot has reviewed the head again the pull request is enqueued as usual."""
+
+    HEAD = "a6203895700"
+    DECISION = "- 2026-12-02 (maintainer, binding): the stale Purpose line in the doc-search spec stands"
+
+    def setUp(self) -> None:
+        FeedTests.setUp(self)
+        self.addCleanup(FeedTests.tearDown, self)
+        from scripts import open_pr
+        # the real rule is in test_github: a Decision before the handled rework's launch no longer counts
+        newer = mock.patch.object(github, "newer_decision",
+                                  side_effect=lambda cfg, p: "" if p.decision_handled else self.DECISION)
+        self.enqueued = []
+        enqueue = mock.patch.object(open_pr, "enqueue", side_effect=lambda *a: self.enqueued.append(a) or
+                                    {"state": "QUEUED", "position": 1})
+        for patch in (newer, enqueue):
+            patch.start()
+            self.addCleanup(patch.stop)
+        github.milestone_cards.return_value = [card(1089, "area/process")]
+        github.open_pulls.return_value = [pull(1092, 1089, head=self.HEAD)]
+
+    def shape(self, *reviews):
+        from scripts.github import Review
+        approved = Review("lunate-reviewer", "APPROVED", self.HEAD, "approve", 5913, "2026-12-02T08:00:00Z")
+        github.pull.return_value = pull(1092, 1089, head=self.HEAD, node_id="PR_1092", reviews=(approved, *reviews),
+                                        committed="2026-12-02T07:00:00Z")
+
+    def test_before_the_decision_is_handled_it_is_a_rework_and_not_enqueued(self) -> None:
+        self.shape()
+        self.assertEqual(feed.main(), 0)
+        self.assertEqual([(l.card, l.rework_pr) for l in self.started], [(1089, 1092)])
+        self.assertTrue(self.started[0].reason.startswith("a Decision newer than its last commit"))
+        self.assertEqual(self.enqueued, [])
+
+    def test_a_handled_decision_launches_no_rework_and_a_review_is_due_before_the_enqueue(self) -> None:
+        from scripts import review as review_job
+        from scripts.github import Review
+        self.shape()
+        harness.note_decision_handled(1089, 1092, self.HEAD, "2026-12-02T22:40:00Z")
+        for _ in range(3):  # never a worker again for it, so never an idle run and never the idle park
+            self.assertEqual(feed.main(), 0)
+        self.assertEqual((self.started, self.enqueued), ([], []))
+        self.assertEqual((harness.idle_runs(1089), harness.parked_cards()), (0, frozenset()))
+        p = harness.with_decision(github.pull.return_value)
+        self.assertIsNone(review_job.skip_reason(p, REQUIRED, {}, "lunate-reviewer"), "the review is due")
+        self.shape(Review("lunate-reviewer", "APPROVED", self.HEAD, "approve", 5920, "2026-12-03T14:45:00Z"))
+        self.assertEqual(feed.main(), 0)
+        self.assertEqual(self.started, [])
+        self.assertEqual([a[0] for a in self.enqueued], [1092], "reviewed again after the Decision: enqueued")
+
+    def test_a_new_commit_after_it_is_the_ordinary_rule_again(self) -> None:
+        self.shape()
+        harness.note_decision_handled(1089, 1092, "0ld" * 3, "2026-12-02T22:40:00Z")
+        self.assertEqual(feed.main(), 0)
+        self.assertEqual([(l.card, l.rework_pr) for l in self.started], [(1089, 1092)])
+
+
 class ParkedNotEnqueuedTests(unittest.TestCase):
     def test_856_approved_green_and_ready_but_its_card_parked_is_never_enqueued(self) -> None:
         FeedTests.setUp(self)

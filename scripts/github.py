@@ -83,6 +83,9 @@ class Pull:
     waits_on: tuple = ()  # open issues its card is blocked by: not reviewed, not armed, not enqueued until they close
     committed: str = ""  # the head commit's committedDate (ISO)
     decided_after: str = ""  # the card's newest Decision entry, when it appeared after `committed` (feed sets it)
+    # when a rework launched for a Decision ended with no commit at this head (`harness.decision_handled`; feed and
+    # review set it): the Decisions before it are handled, and the reviewer bot reviews this head again
+    decision_handled: str = ""
 
     @property
     def capabilities(self) -> frozenset:
@@ -547,6 +550,17 @@ def review_due_after_dismissal(p: Pull, reviewer: str) -> bool:
     return last.author == reviewer and last.state == "DISMISSED" and last.commit == p.head
 
 
+def decision_review_due(p: Pull, reviewer: str) -> bool:
+    """A rework for a Decision ended with no commit at this head (`decision_handled`), and the reviewer bot has not
+    reviewed the head since: its standing verdict, if any, predates the Decision. The head is reviewed again before
+    it is enqueued; the Decision itself never sends it to a worker again (`newer_decision`)."""
+    since = _when(p.decision_handled) if p.decision_handled else None
+    if since is None:
+        return False
+    return not any(r.author == reviewer and r.commit == p.head and r.state in ("APPROVED", "CHANGES_REQUESTED")
+                   and (_when(r.submitted) or since) > since for r in p.reviews)
+
+
 def ready_without_worker(p: Pull, reviewer: str) -> str:
     """Why an open draft needs no worker, only to be marked ready: its verdict was dismissed with nothing after it
     (a review is next), or an approval stands on its head (a rework that changed nothing left it a draft: #1092 was
@@ -617,7 +631,10 @@ def newer_decision(cfg: common.Config, p: Pull) -> str:
     read = [_when(r.submitted) for r in p.reviews if r.author == cfg.reviewer_app and r.commit == p.head
             and r.state in ("APPROVED", "CHANGES_REQUESTED")
             and r.submitted]
-    seen = max([committed, *(at for at in read if at is not None)]) if committed is not None else None
+    # a rework for a Decision that ended with no commit at this head handled every Decision before its launch: the
+    # Decision asked for no change (#1089: "the Purpose line stands"), and its next step is a review, not a rework
+    handled = [_when(p.decision_handled)] if p.decision_handled else []
+    seen = max([committed, *(at for at in read + handled if at is not None)]) if committed is not None else None
     later = [(when, entry) for entry, when in decision_times(cfg, p.card)
              if seen is not None and (_when(when) or seen) > seen]
     return max(later)[1] if later else ""
@@ -957,7 +974,7 @@ def needs_enqueue(p: Pull, required: frozenset, reviewer: str) -> bool:
     (GitHub refuses the enqueue with "Waiting on code owner review"), so such a pull request waits for the
     maintainer's approval — the digest lists it — and the next tick after it enqueues it."""
     return (p.state == "OPEN" and not p.draft and not p.in_queue and not p.disarmed_by and not p.dequeued_by
-            and not p.waits_on and not p.decided_after and p.mergeable == "MERGEABLE" and not p.queue_removal and p.ejection is None
+            and not p.waits_on and not p.decided_after and not decision_review_due(p, reviewer) and p.mergeable == "MERGEABLE" and not p.queue_removal and p.ejection is None
             and p.review_decision == "APPROVED" and check_state(p, required) == "green"
             and verdict(p, reviewer) == "APPROVED")
 
