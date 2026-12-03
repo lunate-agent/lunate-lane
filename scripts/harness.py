@@ -1087,7 +1087,7 @@ def _read_attempts(path: pathlib.Path) -> dict:
     if not path.exists():
         return {"idle_runs": 0, "parked": False, "reason": "", "detail": "", "reworks": {}, "fixes": {}, "died": "",
                 "fallback": "", "no_ask": 0, "charged": {}, "launch": "", "launch_failures": 0, "push": "",
-                "push_failures": 0, "decided": {}}
+                "push_failures": 0}
     try:
         data = json.loads(path.read_text())
         return {"idle_runs": int(data["idle_runs"]), "parked": bool(data["parked"]),
@@ -1097,8 +1097,7 @@ def _read_attempts(path: pathlib.Path) -> dict:
                 "died": str(data.get("died") or ""), "fallback": str(data.get("fallback") or ""),
                 "no_ask": int(data.get("no_ask") or 0), "charged": _charged(data.get("charged")),
                 "launch": str(data.get("launch") or ""), "launch_failures": int(data.get("launch_failures") or 0),
-                "push": str(data.get("push") or ""), "push_failures": int(data.get("push_failures") or 0),
-                "decided": _decided(data.get("decided"))}
+                "push": str(data.get("push") or ""), "push_failures": int(data.get("push_failures") or 0)}
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise StateError(f"the attempts record {path} could not be read: {exc}") from exc
 
@@ -1112,19 +1111,11 @@ def _charged(raw) -> dict:
             "no_ask": int(raw.get("no_ask") or 0)}
 
 
-def _decided(raw) -> dict:
-    """A rework for a Decision that ended with no commit (note_decision_handled): {} or {"pr": int, "head": str,
-    "at": ISO time the rework launched}."""
-    if not raw:
-        return {}
-    return {"pr": int(raw["pr"]), "head": str(raw["head"]), "at": str(raw["at"])}
-
-
 def _write_attempts(path: pathlib.Path, data: dict) -> None:
     if not data["idle_runs"] and not data["parked"] and not data["reworks"] and not data.get("fixes") \
             and not data["died"] and not data.get("fallback") and not data.get("no_ask") \
             and not data.get("charged") and not data.get("launch") and not data.get("launch_failures") \
-            and not data.get("push") and not data.get("push_failures") and not data.get("decided"):
+            and not data.get("push") and not data.get("push_failures"):
         try:
             path.unlink(missing_ok=True)
         except OSError as exc:
@@ -1299,38 +1290,6 @@ def note_pushed(card: int) -> None:
     if data["push"] or data["push_failures"]:
         data["push"], data["push_failures"] = "", 0
         _write_attempts(path, data)
-
-
-def note_decision_handled(card: int, pr: int, head: str, at: str) -> None:
-    """A rework launched at `at` for the card's newest Decision ended cleanly with no commit at `head`: the Decision
-    asked for no change (#1089: "the Purpose line stands"). Every Decision before `at` is handled at that head — it
-    never sends the pull request to a worker again (`github.newer_decision`), and a review is due
-    (`github.decision_review_due`). The run did what it was asked, so it is no idle run: the count is reset and an
-    idle park set by it lifted, as by a commit."""
-    path = _attempts(card)
-    data = _read_attempts(path)
-    data["died"] = ""
-    data["decided"] = {"pr": int(pr), "head": str(head), "at": str(at)}
-    data["idle_runs"] = 0
-    if data["parked"] and data["reason"] == "idle":
-        data["parked"], data["reason"] = False, ""
-        _note_lifted(card)
-    _write_attempts(path, data)
-
-
-def decision_handled(card: int | None, pr: int, head: str) -> str:
-    """When a rework for a Decision ended with no commit on pull request `pr` at `head`, or '' (another head: a new
-    commit, and the ordinary rules hold again)."""
-    if card is None:
-        return ""
-    decided = _read_attempts(_attempts(card))["decided"]
-    return decided["at"] if decided and decided["pr"] == int(pr) and decided["head"] == head else ""
-
-
-def with_decision(p):
-    """The pull request (`github.Pull`) with `decision_handled` read from its card's attempts record."""
-    at = decision_handled(p.card, p.number, p.head)
-    return dataclasses.replace(p, decision_handled=at) if at else p
 
 
 def push_info() -> dict:

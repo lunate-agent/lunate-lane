@@ -1,6 +1,5 @@
 """Reading GitHub's state: incomplete reads raise, checks are judged on the required ones only. No network."""
 
-import dataclasses
 import json
 import pathlib
 import sys
@@ -1004,28 +1003,6 @@ class NewerDecisionTests(unittest.TestCase):
                             Review("lunate-reviewer", "APPROVED", "h1", "", 1, "2026-11-14T12:00:00Z")):
                 p = pull(839, 624, head="h1", committed="2026-11-14T07:06:48Z", reviews=[review_])
                 self.assertEqual(github.newer_decision(CFG, p), self.D3, review_)
-
-    def test_a_decision_handled_with_no_commit_at_the_head_no_longer_triggers_and_a_review_is_due(self) -> None:
-        """#1089, second half: a rework for the newest Decision ended with no commit (the Decision asked for no
-        change). Every Decision before that rework's launch is handled at that head: no Decision rework, and the
-        bot reviews the head again before it is enqueued — once it has, the ordinary rules hold."""
-        from scripts.github import Review
-        old_approval = Review("lunate-reviewer", "APPROVED", "h1", "", 1, "2026-11-14T10:00:00Z")
-        with mock.patch.object(common, "graphql", return_value=self.card_624()):
-            p = pull(839, 624, head="h1", committed="2026-11-14T07:06:48Z", reviews=[old_approval],
-                     decision_handled="2026-11-14T12:40:00Z")
-            self.assertEqual(github.newer_decision(CFG, p), "", "handled: never another rework at this head")
-            self.assertTrue(github.decision_review_due(p, "lunate-reviewer"), "the approval predates the Decision")
-            self.assertFalse(github.needs_enqueue(p, REQUIRED, "lunate-reviewer"), "reviewed first, then enqueued")
-            early = dataclasses.replace(p, decision_handled="2026-11-14T12:00:00Z")
-            self.assertEqual(github.newer_decision(CFG, early), self.D3, "a Decision after the rework's launch still counts")
-            reviewed = dataclasses.replace(p, reviews=(old_approval, Review("lunate-reviewer", "APPROVED", "h1", "", 2,
-                                                                            "2026-11-14T12:50:00Z")))
-            self.assertFalse(github.decision_review_due(reviewed, "lunate-reviewer"))
-            self.assertTrue(github.needs_enqueue(reviewed, REQUIRED, "lunate-reviewer"))
-            self.assertFalse(github.decision_review_due(dataclasses.replace(p, decision_handled=""), "lunate-reviewer"))
-            self.assertIsNone(review_job.skip_reason(p, REQUIRED, {}, "lunate-reviewer"), "the review tick takes it")
-            self.assertEqual(review_job.skip_reason(reviewed, REQUIRED, {}, "lunate-reviewer"), "already reviewed at h1")
 
     def test_an_entry_in_no_recorded_edit_dates_from_the_cards_creation_and_too_many_edits_is_a_refusal(self) -> None:
         body = "## Decisions\n\n- 2026-11-01: from the start\n\n## Next\n\n- 2026-11-02: not a decision\n"

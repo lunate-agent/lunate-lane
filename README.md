@@ -186,11 +186,7 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
      request is due for a rework that carries it out — approved and green or not. It is not enqueued, armed
      auto-merge is turned off, and the rework brief quotes the entry (#839 would have merged without #624's
      newest decision). A standing review by the reviewer bot on the head, submitted after the entry appeared, has
-     read it (its brief carries the Decisions): no rework for that entry then. A rework launched only for a
-     Decision that ends cleanly with no commit has found it asks for no change (#1089: "the Purpose line
-     stands"): every Decision before that rework's launch is handled at the head (`decided` in the card's
-     attempts record), it is no idle run, the pull request is marked ready with auto-merge off, and the reviewer
-     bot reviews the head again before it is enqueued. A new commit is the ordinary rule again.
+     read it (its brief carries the Decisions): no rework for that entry then.
    - **a dismissed verdict is reviewed again, not reworked**: when the newest review on the pull request is the
      reviewer bot's, dismissed, at the current head, with nothing after it (a maintainer withdrew the verdict,
      usually with a Decision), the next step is a review: the feeder launches no worker (#1089: three reworks

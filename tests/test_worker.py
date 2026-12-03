@@ -939,7 +939,7 @@ class OrphanBriefTests(unittest.TestCase):
         p = pull(816, 780, head="3d35f9855", draft=True, checks=RED)
         with mock.patch.object(github, "pull", return_value=p), \
                 mock.patch.object(github, "worker_report", return_value=self.REPORT):
-            text, resume, _ = worker.rework_brief(self.cfg, 816)
+            text, resume = worker.rework_brief(self.cfg, 816)
         self.assertTrue(resume)
         self.assertIn("### The last run did not finish", text)
         self.assertIn("> **Incomplete — the pull request stays a draft and auto-merge is not armed:** the session "
@@ -951,7 +951,7 @@ class OrphanBriefTests(unittest.TestCase):
         p = pull(816, 780, draft=True, reviews=[review("CHANGES_REQUESTED", body="fix x.cs:3")])
         with mock.patch.object(github, "pull", return_value=p), \
                 mock.patch.object(github, "worker_report", return_value=""):
-            text, resume, _ = worker.rework_brief(self.cfg, 816)
+            text, resume = worker.rework_brief(self.cfg, 816)
         self.assertFalse(resume)
         self.assertIn("fix x.cs:3", text)
         self.assertIn("(no reason on record", text)
@@ -978,72 +978,6 @@ class OrphanDriveTests(DriveCase):
                 self.assertEqual(worker.drive(self.cfg, 3, 77), 1)
         self.assertEqual(self.dispatched, [False])
         self.assertIn("the session made no new commit", self.comments[0][1])
-
-
-class DecisionNoChangeDriveTests(DriveCase):
-    """#1089, second half (2026-12-02): the maintainer's Decision "the Purpose line stands" was newer than #1092's
-    head, so each rework had it as its only reason; with nothing to change each made no commit, and three of them
-    parked the card as idle. A rework launched only for a Decision that ends cleanly with no commit has found it
-    asks for no change: handled at the head, marked ready for a review, not armed, and no idle run."""
-
-    DECISION = "- 2026-12-02 (maintainer, binding): the stale Purpose line in the doc-search spec stands"
-
-    def setUp(self) -> None:
-        super().setUp()
-        self.sha = self.push_branch("wt/issue-3", "first.cs")
-        self.settled = []
-        for patch in (mock.patch.object(github, "newer_decision", return_value=self.DECISION),
-                      mock.patch.object(github, "worker_report", return_value=""),
-                      mock.patch.object(open_pr, "_worker_token", return_value="t"),
-                      mock.patch.object(open_pr, "_settle", side_effect=lambda *a, **k: self.settled.append((a, k)))):
-            patch.start()
-            self.addCleanup(patch.stop)
-
-    def shape(self, *reviews, draft=False):
-        return mock.patch.object(github, "pull", return_value=pull(77, 3, head=self.sha, draft=draft, node_id="PR_77",
-                                                                   reviews=reviews))
-
-    def test_a_decision_rework_with_no_commit_records_it_handled_and_marks_ready_for_a_review(self) -> None:
-        for _ in range(2):  # two earlier no-op reworks, as on #1089 before its third
-            harness.note_attempt(3)
-        with self.shape(draft=True):
-            harness.note_attempt(3)  # the third: at the cap
-            with self.fake_session(commit=False, text="The Decision asks for no change: the Purpose line stands."):
-                self.assertEqual(worker.drive(self.cfg, 3, 77), 0)
-        self.assertEqual(self.dispatched, [], "nothing new to push, and never armed")
-        (args, kwargs), = self.settled
-        self.assertEqual((args[1], args[2], args[3], args[5], kwargs), (77, "PR_77", False, self.sha,
-                                                                         {"ready_only": True}))
-        data = harness.attempts(3)
-        self.assertEqual((data["decided"]["pr"], data["decided"]["head"]), (77, self.sha))
-        self.assertEqual((data["idle_runs"], data["parked"]), (0, False), "not an idle run, so no idle park")
-        self.assertTrue(harness.decision_handled(3, 77, self.sha))
-        self.assertEqual(harness.decision_handled(3, 77, "other-head"), "", "a new commit: the ordinary rules")
-        number, body = self.comments[0]
-        self.assertEqual(number, 77)
-        self.assertIn("**No change for the Decision:**", body)
-        self.assertIn("the Purpose line stands", body)
-        self.assertIn("a review is due", (self.cfg.state / "logs" / "worker-3.log").read_text())
-
-    def test_a_decision_with_a_request_for_changes_still_needs_a_commit(self) -> None:
-        with self.shape(review("CHANGES_REQUESTED", commit=self.sha)), self.fake_session(commit=False):
-            self.assertEqual(worker.drive(self.cfg, 3, 77), 1)
-        self.assertEqual((self.settled, harness.attempts(3)["decided"]), ([], {}))
-        self.assertIn("the session made no new commit", self.comments[0][1])
-
-    def test_a_session_that_did_not_end_cleanly_handles_nothing(self) -> None:
-        for kwargs in (dict(stalled=True), dict(dirty=True), dict(rc=1),
-                       dict(text="NEEDS-PERSON: none.")):
-            with self.subTest(**kwargs), self.shape(), self.fake_session(commit=False, **kwargs):
-                harness.note_attempt(3)
-                worker.drive(self.cfg, 3, 77)
-                self.assertEqual((self.settled, harness.attempts(3)["decided"]), ([], {}))
-
-    def test_a_decision_rework_that_commits_takes_the_ordinary_path(self) -> None:
-        with self.shape(), self.fake_session():
-            self.assertEqual(worker.drive(self.cfg, 3, 77), 0)
-        self.assertEqual(self.dispatched, [True])
-        self.assertEqual((self.settled, harness.attempts(3)["decided"]), ([], {}))
 
 
 class ReadyRunDriveTests(DriveCase):
@@ -1423,7 +1357,7 @@ class DecisionReworkBriefTests(unittest.TestCase):
         with mock.patch.object(github, "pull", return_value=p), \
                 mock.patch.object(github, "required_checks", return_value=REQUIRED), \
                 mock.patch.object(github, "newer_decision", return_value=newest):
-            findings, resume, _ = worker.rework_brief(state.cfg, 839)
+            findings, resume = worker.rework_brief(state.cfg, 839)
         self.assertIn("### A maintainer decided something after your last commit", findings)
         self.assertIn("> " + newest, findings)
         self.assertFalse(resume)
@@ -1458,7 +1392,7 @@ class Rework856Tests(BuildGateTests):
                 mock.patch.object(github, "worker_report", return_value="**Incomplete — stalled**"), \
                 mock.patch.object(harness, "reran", return_value=frozenset()), \
                 mock.patch.object(common, "gh", return_value=self.LOG):
-            findings, resume, _ = worker.rework_brief(self.cfg, 856)
+            findings, resume = worker.rework_brief(self.cfg, 856)
         self.assertIn("### Checks are failing", findings)
         self.assertIn("`verify (ubuntu-latest, 1/4)` (failure)", findings)
         self.assertIn("error CS0103: The name 'ScratchPath' does not exist", findings)
@@ -1490,7 +1424,7 @@ class Rework856Tests(BuildGateTests):
 
         with mock.patch.object(harness, "run_session", side_effect=run), \
                 mock.patch.object(worker, "_run_build", side_effect=self.build), \
-                mock.patch.object(worker, "rework_brief", return_value=("### The last run did not finish", True, "")):
+                mock.patch.object(worker, "rework_brief", return_value=("### The last run did not finish", True)):
             self.assertEqual(worker.drive(self.cfg, 850, 856), 0)
         self.assertEqual(len(self.prompts), 2, "round 3's session got the compile error back although it made no commit")
         self.assertIn("ThemeFileTests.cs(30,47): error CS0103: The name 'ScratchPath'", self.prompts[1][0])
@@ -1578,7 +1512,7 @@ class CiOkDependencyTests(unittest.TestCase):
                 mock.patch.object(github, "failure_kind", return_value="real"), \
                 mock.patch.object(github, "required_checks", return_value=REQUIRED), \
                 mock.patch.object(common, "gh", side_effect=gh):
-            findings, _, _ = worker.rework_brief(state.cfg, 856)
+            findings, _ = worker.rework_brief(state.cfg, 856)
         self.assertIn("#### `verify (ubuntu-latest, 2/4)` — failure", findings)
         self.assertNotIn("#### `ci-ok`", findings, "the roll-up's own log is never quoted when a job it needs failed")
         errors = findings[findings.index("Errors in the log:"):findings.index("The log around them:")]
