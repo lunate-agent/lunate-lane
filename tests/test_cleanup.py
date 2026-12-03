@@ -202,7 +202,7 @@ class FinishedCardTests(unittest.TestCase):
         order = []
         with mock.patch.object(feed, "check_lane_code"), mock.patch.object(open_pr, "sweep_secret_dir", return_value=0), \
                 mock.patch.object(harness, "lifted_by_hand", return_value=[]), \
-                mock.patch.object(feed, "decide_all", return_value=([launch], [], [], [], [], [], [])), \
+                mock.patch.object(feed, "decide_all", return_value=([launch], [], [], [], [], [], [], [])), \
                 mock.patch.object(github, "closed_card", return_value=None), \
                 mock.patch.object(feed, "start", side_effect=lambda cfg, l: order.append("launch") or 4242), \
                 mock.patch.object(github, "open_pulls", return_value=[]), \

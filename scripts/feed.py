@@ -36,11 +36,13 @@ def decide(cfg: common.Config) -> tuple[list[cards.Launch], list[str]]:
 
 
 def decide_all(cfg: common.Config) -> tuple[list[cards.Launch], list[str], list[github.Pull], list[github.Pull],
-                                            list[github.Pull], list[github.Pull]]:
+                                            list[github.Pull], list[github.Pull], list[github.Pull], list[github.Pull]]:
     """The launches and notes; the worker pull requests whose required checks failed for infra reasons and have
     not been rerun on their head yet (rerun once, not reworked); those to enqueue; armed ones whose card waits on
     an open issue (disarmed: a slice started before its predecessor must not land first); and approved ones the
-    merge queue removed at their head for an infra reason (re-enqueued, up to `github.REQUEUE_LIMIT` per head).
+    merge queue removed at their head for an infra reason (re-enqueued, up to `github.REQUEUE_LIMIT` per head);
+    those whose bot reviews a person's approval supersedes; and drafts whose verdict was dismissed with nothing
+    after it, to mark ready for a review (#1089).
     A queue removal that failed for real, or left a conflict, is a rework (`cards.plan`)."""
     # the running workers first: a worker that finishes between the two reads leaves its pull request ready, and
     # a draft read before that would look orphaned
@@ -69,6 +71,11 @@ def decide_all(cfg: common.Config) -> tuple[list[cards.Launch], list[str], list[
                and p.ejection is not None and p.ejection.kind == "infra" and p.review_decision == "APPROVED"
                and github.verdict(p, cfg.reviewer_app) == "APPROVED"]
     superseded = [p for p in worker_pulls if p.state == "OPEN" and github.superseded_by_person(p, cfg.reviewer_app)[1]]
+    # a dismissed verdict with nothing after it is due for a review (#1089), and review skips a draft; an approved
+    # head left a draft is enqueued once ready: both are marked ready, never sent to a worker
+    to_ready = [p for p in worker_pulls if p.card not in running and p.card not in parked
+                and github.ready_without_worker(p, cfg.reviewer_app)
+                and cards.rework_reason(p, cfg.reviewer_app, required, reran) is None]
     # a fragment that lands while a release pull request is open ships in neither changelog (lunate#1003 after #1006):
     # it waits for the release to merge. Read only when one would be enqueued, so a quiet tick costs nothing.
     # Auto-merge would land one past this hold the moment the reviewer approves (lunate#1014, armed by its worker
@@ -85,7 +92,22 @@ def decide_all(cfg: common.Config) -> tuple[list[cards.Launch], list[str], list[
         enqueue = [p for p in enqueue if p not in adding]
         ejected = [p for p in ejected if p not in adding]
         disarm = disarm + armed
-    return launches, notes, rerun, enqueue, disarm, ejected, superseded
+    return launches, notes, rerun, enqueue, disarm, ejected, superseded, to_ready
+
+
+def ready_for_review(cfg: common.Config, p: github.Pull, dry_run: bool) -> None:
+    """Mark a draft ready, auto-merge off, that needs no worker (`github.ready_without_worker`): one whose verdict
+    was dismissed is reviewed by the next review tick (#1089), an approved one is enqueued by a later feeder tick."""
+    what = f"#{p.number} ready at {p.head[:8]} ({github.ready_without_worker(p, cfg.reviewer_app)})"
+    if dry_run:
+        common.log(JOB, f"would mark {what}")
+        return
+    try:
+        open_pr._settle(open_pr._worker_token(), p.number, p.node_id, False, cfg.base, p.head, ready_only=True)
+    except LaneError as exc:
+        common.log(JOB, f"FAILED to mark {what} — {exc}")
+        return
+    common.log(JOB, f"marked {what}, auto-merge off")
 
 
 SUPERSEDED = "Superseded by the maintainer's approval at the current head"
@@ -257,9 +279,11 @@ def tick(dry_run: bool = False) -> None:
     if not dry_run:  # a park or unpark that happened without its label and assignment, or whose flagging failed
         parked.reconcile(cfg, harness.parked_cards(), JOB)
     parked.sweep_closed(cfg, harness.parked_cards(), JOB, dry_run)  # labels a lost record left on closed ones
-    launches, notes, reruns, enqueues, disarms, ejected, superseded = decide_all(cfg)
+    launches, notes, reruns, enqueues, disarms, ejected, superseded, to_ready = decide_all(cfg)
     for p in superseded:  # first: GitHub reads it APPROVED from the next tick, which enqueues it
         dismiss_superseded(cfg, p, dry_run)
+    for p in to_ready:
+        ready_for_review(cfg, p, dry_run)
     for p in reruns:
         rerun(cfg, p, dry_run)
     # the launches first, in the order they were chosen, then the notes on why nothing else was (#3)

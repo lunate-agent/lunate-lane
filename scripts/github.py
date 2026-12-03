@@ -51,6 +51,7 @@ class Review:
     commit: str
     body: str = ""
     id: int = 0  # GitHub's REST id (`databaseId`), to dismiss it by
+    submitted: str = ""  # submittedAt (ISO): a review after a Decision appeared was written knowing it
 
 
 @dataclasses.dataclass(frozen=True)
@@ -322,7 +323,7 @@ autoMergeEvents:timelineItems(last:1,itemTypes:[AUTO_MERGE_ENABLED_EVENT,AUTO_ME
 ... on AutoMergeDisabledEvent{actor{__typename login}}}}
 closingIssuesReferences(first:10){pageInfo{hasNextPage} nodes{number labels(first:50){pageInfo{hasNextPage} nodes{name}}
 blockedBy(first:50){pageInfo{hasNextPage} nodes{number state}}}}
-reviews(last:100){pageInfo{hasPreviousPage} nodes{databaseId author{login} state body commit{oid}}}
+reviews(last:100){pageInfo{hasPreviousPage} nodes{databaseId author{login} state body commit{oid} submittedAt}}
 files(first:100){pageInfo{hasNextPage} nodes{path}}
 commits(last:1){nodes{commit{oid committedDate checkSuites(first:50){pageInfo{hasNextPage} nodes{databaseId status createdAt
 workflowRun{databaseId runAttempt workflow{databaseId}}}} statusCheckRollup{contexts(first:100){pageInfo{hasNextPage}
@@ -363,7 +364,7 @@ def pull(cfg: common.Config, number: int) -> Pull:
         labels=frozenset(label["name"] for i in issues
                          for label in _complete(i["labels"], f"#{number}'s issue #{i['number']}'s labels")),
         reviews=tuple(Review(login(r.get("author")), str(r["state"]), str((r.get("commit") or {}).get("oid") or ""),
-                             str(r.get("body") or ""), int(r.get("databaseId") or 0))
+                             str(r.get("body") or ""), int(r.get("databaseId") or 0), str(r.get("submittedAt") or ""))
                       for r in node["reviews"]["nodes"]),
         checks=checks, files=_files(cfg, int(number), node["files"]),
         in_queue=in_queue, queue_removal=removal["reason"], queue_removed_at=removal["at"],
@@ -535,6 +536,30 @@ def verdict(p: Pull, reviewer: str) -> str | None:
     return reviewer_verdict(p, reviewer)
 
 
+def review_due_after_dismissal(p: Pull, reviewer: str) -> bool:
+    """The newest review on the pull request is the reviewer bot's, dismissed, at the current head, and nothing
+    came after it: a maintainer withdrew the verdict (#1089: with a Decision that the requested change is not to be
+    made). There is nothing for a worker to change — the next step is a review of the same head, not a rework."""
+    reviews = [r for r in p.reviews if r.state != "PENDING"]
+    if not reviews:
+        return False
+    last = reviews[-1]
+    return last.author == reviewer and last.state == "DISMISSED" and last.commit == p.head
+
+
+def ready_without_worker(p: Pull, reviewer: str) -> str:
+    """Why an open draft needs no worker, only to be marked ready: its verdict was dismissed with nothing after it
+    (a review is next), or an approval stands on its head (a rework that changed nothing left it a draft: #1092 was
+    approved at 21:39:59Z, and the rework started at 21:40 on the old Decision turned it back into one). '' else."""
+    if p.state != "OPEN" or not p.draft:
+        return ""
+    if review_due_after_dismissal(p, reviewer):
+        return "its verdict was dismissed, nothing newer"
+    if verdict(p, reviewer) == "APPROVED":
+        return f"approved at {p.head[:8]}"
+    return ""
+
+
 def person_approved(p: Pull, reviewer: str) -> str:
     """The login of a person (not the reviewer bot) whose approval on the current head stands, or ''."""
     if verdict(p, reviewer) != "APPROVED":
@@ -586,8 +611,15 @@ def newer_decision(cfg: common.Config, p: Pull) -> str:
     if p.card is None or not p.committed:
         return ""
     committed = _when(p.committed)
+    # a standing review by the reviewer bot on this head, written after the Decision appeared, read it: its brief
+    # carries the card's Decisions. Without this the review a dismissal asks for (review_due_after_dismissal) would
+    # be followed by the same Decision's rework, round after round (#1089).
+    read = [_when(r.submitted) for r in p.reviews if r.author == cfg.reviewer_app and r.commit == p.head
+            and r.state in ("APPROVED", "CHANGES_REQUESTED")
+            and r.submitted]
+    seen = max([committed, *(at for at in read if at is not None)]) if committed is not None else None
     later = [(when, entry) for entry, when in decision_times(cfg, p.card)
-             if committed is not None and (_when(when) or committed) > committed]
+             if seen is not None and (_when(when) or seen) > seen]
     return max(later)[1] if later else ""
 
 
