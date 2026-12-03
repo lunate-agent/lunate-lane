@@ -185,8 +185,11 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
      card's edit history; an entry's date has no time of day) after the pull request's head commit, the pull
      request is due for a rework that carries it out — approved and green or not. It is not enqueued, armed
      auto-merge is turned off, and the rework brief quotes the entry (#839 would have merged without #624's
-     newest decision). A standing review by the reviewer bot on the head, submitted after the entry appeared, has
-     read it (its brief carries the Decisions): no rework for that entry then.
+     newest decision). An approval on the head submitted after the entry appeared — the reviewer bot's or a
+     person's — handles it (lunate-lane#96): a Decision that asks for no change (#1089: "the Purpose line stands")
+     is answered by approving the head as it is, so no rework is launched, and the feeder's log says
+     `#N: its Decision needs no rework — approved at <time> by <login>, after <entry>`. A request for changes
+     clears nothing; with no approval after it, the Decision still reworks.
    - **a dismissed verdict is reviewed again, not reworked**: when the newest review on the pull request is the
      reviewer bot's, dismissed, at the current head, with nothing after it (a maintainer withdrew the verdict,
      usually with a Decision), the next step is a review: the feeder launches no worker (#1089: three reworks

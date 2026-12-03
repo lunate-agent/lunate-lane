@@ -50,14 +50,19 @@ def decide_all(cfg: common.Config) -> tuple[list[cards.Launch], list[str], list[
     milestone = github.milestone_cards(cfg)
     pulls = github.open_pulls(cfg)
     worker_pulls = [github.pull(cfg, p.number) for p in pulls if p.author == cfg.worker_app]
-    # the card's newest Decision, when it came after the head commit: a rework, never an enqueue first (#839)
-    worker_pulls = [dataclasses.replace(p, decided_after=github.newer_decision(cfg, p))
-                    if p.state == "OPEN" and p.card is not None and p.card not in running else p for p in worker_pulls]
+    # the card's newest Decision, when it came after the head commit: a rework, never an enqueue first (#839) —
+    # unless an approval on the head came after it (lunate-lane#96), which the log names
+    triggers = {p.number: github.decision_trigger(cfg, p) for p in worker_pulls
+                if p.state == "OPEN" and p.card is not None and p.card not in running}
+    worker_pulls = [dataclasses.replace(p, decided_after=triggers[p.number][0]) if p.number in triggers else p
+                    for p in worker_pulls]
     pins = cards.load_pins(cfg.pins)
     required = github.required_checks(cfg)
     reran, parked = harness.reran(), harness.parked_cards()
     launches, notes = cards.plan(cards=milestone, open_pulls=pulls, worker_pulls=worker_pulls, running=running,
                                  rules=rules(cfg), pins=pins, parked=parked, required=required, reran=reran)
+    notes = notes + [f"#{number}: its Decision needs no rework — {cleared}"
+                     for number, (_, cleared) in sorted(triggers.items()) if cleared]
     rerun = [p for p in worker_pulls if p.state == "OPEN" and not p.draft and p.card not in running
              and p.card not in parked and (p.number, p.head) not in reran
              and github.failure_kind(p, required) == "infra"]

@@ -605,22 +605,38 @@ def decision_times(cfg: common.Config, card: int) -> list[tuple[str, str]]:
 
 
 def newer_decision(cfg: common.Config, p: Pull) -> str:
-    """The card's newest Decision entry that appeared after the pull request's head commit, or ''. Such a pull
-    request is due for a rework that carries it out, approved and green or not, and is not enqueued first (#839,
-    2026-11-14: approved and clean, it would have merged without #624's newest decision)."""
+    """The card's newest Decision entry that appeared after the pull request's head commit and that no approval on
+    the head came after, or ''. Such a pull request is due for a rework that carries it out, approved and green or
+    not, and is not enqueued first (#839, 2026-11-14: approved and clean, it would have merged without #624's newest
+    decision). See `decision_trigger`."""
+    return decision_trigger(cfg, p)[0]
+
+
+def decision_trigger(cfg: common.Config, p: Pull) -> tuple[str, str]:
+    """(Decision, cleared): the card's newest Decision entry that appeared after the head commit, as `Decision` when
+    it still asks for a rework, or as `cleared` — 'approved at <time> by <login>, after <entry>' — when the head
+    carries an approval submitted after it appeared (lunate-lane#96). A Decision that asks for no change (#1089:
+    "the Purpose line stands") is answered by approving the head as it is; a rework would have nothing to do, make
+    no commit, and park the card as idle — and turning the approved pull request into a draft takes it out of the
+    merge queue. Any standing APPROVED review on the head counts, the reviewer bot's or a person's: its brief, or
+    the person, read the Decision. A request for changes clears nothing, and with no approval after it the
+    Decision still reworks. ('', '') when no Decision is newer than the head commit."""
     if p.card is None or not p.committed:
-        return ""
+        return "", ""
     committed = _when(p.committed)
-    # a standing review by the reviewer bot on this head, written after the Decision appeared, read it: its brief
-    # carries the card's Decisions. Without this the review a dismissal asks for (review_due_after_dismissal) would
-    # be followed by the same Decision's rework, round after round (#1089).
-    read = [_when(r.submitted) for r in p.reviews if r.author == cfg.reviewer_app and r.commit == p.head
-            and r.state in ("APPROVED", "CHANGES_REQUESTED")
-            and r.submitted]
-    seen = max([committed, *(at for at in read if at is not None)]) if committed is not None else None
-    later = [(when, entry) for entry, when in decision_times(cfg, p.card)
-             if seen is not None and (_when(when) or seen) > seen]
-    return max(later)[1] if later else ""
+    if committed is None:
+        return "", ""
+    later = [(_when(when) or committed, entry) for entry, when in decision_times(cfg, p.card)]
+    later = [(when, entry) for when, entry in later if when > committed]
+    if not later:
+        return "", ""
+    when, entry = max(later)
+    approvals = [(at, r.author) for r in p.reviews if r.commit == p.head and r.state == "APPROVED"
+                 for at in (_when(r.submitted),) if at is not None and at > when]
+    if approvals:
+        at, who = max(approvals)
+        return "", f"approved at {at.strftime('%Y-%m-%dT%H:%M:%SZ')} by {who}, after {entry[:120]}"
+    return entry, ""
 
 
 def superseded_by_person(p: Pull, reviewer: str) -> tuple[str, tuple[int, ...]]:
