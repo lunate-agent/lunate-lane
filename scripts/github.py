@@ -915,6 +915,35 @@ def queue_run(cfg: common.Config, number: int, removed_at: str) -> dict | None:
 
 PASSED_JOB = {"success", "skipped", "neutral"}
 
+# A failing step whose last lines carry one of these failed on the network or a registry, not on the change: #1095
+# (2026-12-03, merge_group run 47191772435) left the queue on `docker pull ubuntu:24.04` failing with
+# `Post "https://auth.docker.io/token": net/http: TLS handshake timeout`, was reworked as a real failure, and the
+# rework had nothing to change.
+NETWORK_FAILURES = re.compile(
+    r"TLS handshake timeout|i/o timeout|connection reset by peer|connection refused|Could not resolve host|"
+    r"Temporary failure in name resolution|net/http: request canceled|failed to fetch oauth token|toomanyrequests|"
+    r"\b(?:502 Bad Gateway|503 Service Unavailable|504 Gateway Time-?out)\b", re.IGNORECASE)
+STEP_TAIL = 15  # how many lines before a failing step's `##[error]` are read for a network failure
+
+
+def network_failure(cfg: common.Config, job_id: int) -> str:
+    """The network or registry error that failed this job's failing step, from the last lines before its first
+    `##[error]` (within that step), or ''. A log that cannot be read is '' — the removal stays a real failure."""
+    try:
+        log = common.gh("api", f"repos/{cfg.slug}/actions/jobs/{int(job_id)}/logs")
+    except GhError:
+        return ""
+    lines = str(log or "").splitlines()
+    end = next((i for i, line in enumerate(lines) if "##[error]" in line), None)
+    if end is None:
+        return ""
+    start = max((i for i in range(end) if "##[group]Run " in lines[i]), default=0)
+    for line in reversed(lines[max(start, end - STEP_TAIL):end + 1]):
+        found = NETWORK_FAILURES.findall(line)
+        if found:  # the last on the line: an error chain ends with its cause
+            return found[-1]
+    return ""
+
 
 def queue_ejection(cfg: common.Config, number: int, reason: str, at: str, mergeable: str) -> Ejection:
     """Classify a removal of the current head from the merge queue.
@@ -923,9 +952,10 @@ def queue_ejection(cfg: common.Config, number: int, reason: str, at: str, mergea
     that is MERGEABLE now conflicted with an entry ahead of it that has since left (#827): there is nothing to merge
     in a rework, so it is re-enqueued like infra, under the same cap. UNKNOWN is 'pending'.
     real: a job of the entry's merge_group run has a failing step — the aggregate check (`ci-ok`) only when it
-    failed at a step other than its aggregating one.
+    failed at a step other than its aggregating one — that did not fail on the network (`network_failure`).
     infra: everything else — the failed jobs were cancelled or timed out without a failing step (#824 and #829:
-    a macOS shard "not acquired by Runner", 0 steps), no job failed, or no merge_group run of the entry exists."""
+    a macOS shard "not acquired by Runner", 0 steps), their failing step failed on the network or a registry
+    (#1095: Docker Hub's TLS handshake timeout), no job failed, or no merge_group run of the entry exists."""
     if mergeable == "CONFLICTING":
         return Ejection("conflict", reason, at, "GitHub reads it CONFLICTING with the base")
     if reason.lower() == "merge_conflict":
@@ -953,7 +983,11 @@ def queue_ejection(cfg: common.Config, number: int, reason: str, at: str, mergea
                 real.append((name, int(job.get("id") or 0), failed))
             continue
         if failed:
-            real.append((name, int(job.get("id") or 0), failed))
+            network = network_failure(cfg, int(job.get("id") or 0))
+            if network:
+                infra.append(f"{name} failed at {', '.join(failed)} on the network ({network})")
+            else:
+                real.append((name, int(job.get("id") or 0), failed))
         else:
             infra.append(f"{name} {conclusion} with {len(steps)} step(s)")
     if real:
