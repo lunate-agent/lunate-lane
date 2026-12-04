@@ -484,6 +484,16 @@ class CardDecisionsTests(unittest.TestCase):
         self.assertIn("The ADR renumbering to 0037 stays in this pull request", verdict)
         self.assertIn("adr/0037", self.FINDING_848)  # the finding this Decision makes non-blocking
 
+    def test_a_stale_purpose_paragraph_is_no_finding_in_the_rendered_brief(self) -> None:
+        """#1089 (2026-12-02): #1092's review blocked on the stale `## Purpose` line of the doc-search spec; the
+        maintainer's Decision withdrew it. The brief says so up front, among the OpenSpec checks."""
+        text = self.render(self.BODY_809)
+        checks = text[text.index("## What to check"):text.index("## Scope")]
+        lifecycle = checks[checks.index("4. **OpenSpec lifecycle**"):checks.index("5. **Changelog**")]
+        self.assertIn("A stale `## Purpose` paragraph in a spec is not a finding; mention it as a note at most.",
+                      lifecycle)
+        self.assertEqual(text.count("stale `## Purpose`"), 1)
+
     def test_no_decisions_section_adds_nothing_and_undated_lines_are_not_decisions(self) -> None:
         self.assertEqual(review.card_decisions("## Acceptance\n\n- a\n"), "")
         self.assertEqual(review.card_decisions("## Decisions\n\n- maybe later\n"), "")

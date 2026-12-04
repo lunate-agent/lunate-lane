@@ -25,6 +25,7 @@ The worktree at {{WORKTREE}} is checked out at that head. The diff against `orig
    removes must be one the issue asks to change, and must not contradict another open PR's delta without saying
    so. A conflict in `openspec/specs/**` resolved by hand (instead of reverting the archive commit, merging
    `origin/{{BASE}}` and re-archiving) is a lifecycle violation.
+   A stale `## Purpose` paragraph in a spec is not a finding; mention it as a note at most.
 5. **Changelog**: {{FRAGMENT_CHECK}}
 6. **Scope**: the card's scope is its own **Scope** and **Acceptance** sections (quoted below; without them, what
    the card's text asks). Its `area/*` label only schedules the card — one card per area at a time — and does not
