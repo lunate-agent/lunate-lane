@@ -1209,7 +1209,7 @@ DIED_LIMIT = 160
 #     The idle run and the rework round the feeder charged before starting it are handed back, and the reason is
 #     kept for the digest's "launch failing: <reason>" until a session starts. The feeder tries it again each tick;
 #     after LAUNCH_LIMIT failures in a row (an hour of ticks) the card is parked as "launch failing: <reason>", so
-#     one broken setup frees its WIP slot and its area instead of blocking the whole area.
+#     one broken setup frees its WIP slot (and its area, unless it has an open pull request) instead of blocking the whole area.
 
 LAUNCH_LIMIT = 6
 
@@ -1261,7 +1261,7 @@ def launch_info() -> dict:
 # checkout) is an infra failure too: the commits are in the worktree, the worker did its part. The run is not an
 # idle run — the next run on the same unpushed commits makes no new commit, and is not one either — and the reason
 # is kept for the digest's "push failing: <reason>" until a push succeeds. After PUSH_LIMIT failed pushes in a row
-# the card is parked as "push failing: <reason>", so a broken push frees its WIP slot and its area, as a launch does.
+# the card is parked as "push failing: <reason>", so a broken push frees its WIP slot (and its area, unless it has an open pull request), as a launch does.
 
 PUSH_LIMIT = 6
 

@@ -104,9 +104,11 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
      briefs of every card it blocked then carry that comment verbatim, in case the card text was not updated.
    - **limits**: total WIP ≤ `wip_limit`, where WIP is the cards in flight — each open worker pull request plus
      each running worker, a worker and its own pull request counted once, leaving out parked cards with no worker
-     running (they wait on a person, not on the lane) — and at most one card in flight per `area/*` label, where a
-     parked card with no worker running holds no area either (a conflict it meets later is its rework's to
-     resolve by merging main). A card without an area label has no area limit. A
+     running (they wait on a person, not on the lane) — and at most one card in flight per `area/*` label. A
+     parked card's open pull request still holds its areas (#1110 was parked with #1136 open, #1111 started in
+     `area/core` beside it, and their OpenSpec deltas conflicted on the same requirement), except against a card
+     the parked card waits on (native blocked-by) or a pinned card — so a parked card waiting on another card of
+     its own area does not hold it back (#627 and #875). A card without an area label has no area limit. A
      `kind/bug` card skips the area limit against ordinary cards, but not against another bug: it waits while
      a bug of its area is in flight (#1080 and #1081, two `area/core` bugs run at once, conflicted in their spec
      deltas). It still counts toward WIP and still waits on its blocked-by.
@@ -116,15 +118,15 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
      main, a red required check, a queue conflict or failure, an orphaned draft, a newer Decision (fix reworks, #58:
      a worker resolves those unaided, so they do not spend the review budget, but a branch that keeps pushing red
      commits is still stopped). The feeder parks it instead of starting the next one. The feeder no longer starts or reworks a parked card, its
-     open pull request no longer counts toward WIP or holds its areas, the run that parked it says so once in a comment on the pull
+     open pull request no longer counts toward WIP (it still holds its areas, see **limits**), the run that parked it says so once in a comment on the pull
      request (on the issue if there is none), and the digest lists it. A new commit resets the idle-run count (and
      lifts an idle park) but not the rework rounds or fix reworks. Every count is taken when the feeder launches a run, before
      anything that can fail — and handed back if the run fails before its session starts (#1061): a held worktree,
      a failed fetch or a broken checkout is an infra failure, not a run or a rework round. Such a launch is logged
      ("LAUNCH FAILED before the session started"), retried each tick, and in the digest as "launch failing:
      <reason>" (and `lane.py status`) until a session starts. After 6 launch failures in a row (about an hour of
-     ticks) the card is parked as "launch failing: <reason>", with a comment: a parked card frees its WIP slot and
-     its area, so one broken setup does not hold up its whole area. A push that fails after the worker made its
+     ticks) the card is parked as "launch failing: <reason>", with a comment: a parked card frees its WIP slot, and
+     one that never opened a pull request holds no area either, so one broken setup does not hold up its whole area. A push that fails after the worker made its
      commits (#1087) is an infra failure too: the commits stay in the worktree, the run is not an idle run —
      neither is a later run that finds the work done and only has those commits to push — and it is logged
      ("PUSH FAILED"), in the digest as "push failing: <reason>" and in `lane.py status` until a push succeeds;
