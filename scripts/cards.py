@@ -6,8 +6,10 @@ be tested without a network.
     order:  pins first, then `kind/bug`, then cards other open issues wait on, then oldest first
     room:   total WIP (cards with an open worker PR or a running worker, less parked cards with no worker
             running) below the limit, and no other card of the same area in flight — a parked card with no worker
-            running holds neither a WIP slot nor its area: it waits on a person, and a conflict it meets later is
-            handled by its rework merging main. A `kind/bug` card skips the area rule against ordinary cards, but
+            running frees its WIP slot, but its open pull request still holds its areas (#1110 was parked with
+            #1136 open, #1111 started in area/core beside it, and their spec deltas conflicted on the same
+            requirement), except against a card it waits on or a pinned card (#627, parked in area/core until #875
+            landed, held #875 back every tick). A `kind/bug` card skips the area rule against ordinary cards, but
             not against another bug: it waits while a bug of its area is in flight (#1080 and #1081, both
             area/core bugs, ran at once and their spec deltas conflicted). It still counts toward WIP, still waits
             on its blocked-by, and still holds its area for the cards after it. An in-flight card whose labels
@@ -125,8 +127,10 @@ def plan(*, cards: list[Card], open_pulls: list[Pull], worker_pulls: list[Pull],
     `open_pulls` is every open pull request (any author): a card one of them carries or closes is never started.
     `worker_pulls` are the worker identity's open pull requests, in full. `running` maps the card of each
     running worker to its areas. A `parked` card is neither reworked nor started; unless its worker still runs, it
-    counts toward neither WIP nor the area rule — otherwise a parked card waiting on another card of its own area
-    would hold that card back for good.
+    does not count toward WIP. Its open pull request still holds its areas — a card started beside it writes the
+    same specs, and the conflict waits for whoever unparks it — except against a card the parked card waits on
+    (blocked-by) or a pinned card: otherwise a parked card waiting on another card of its own area would hold
+    that card back for good.
     """
     by_number = {card.number: card for card in cards}
 
@@ -149,6 +153,10 @@ def plan(*, cards: list[Card], open_pulls: list[Pull], worker_pulls: list[Pull],
 
     bug_held = frozenset().union(*(pull_areas(p) for p in active if holds_for_bugs(p.card, p.labels)),
                                  *(areas for card, areas in running.items() if holds_for_bugs(card)))
+    # a parked card's open pull request keeps its areas: (card, areas, the cards it waits on)
+    parked_holds = [(p.card, pull_areas(p), frozenset(by_number[p.card].blocked_by) if p.card in by_number else
+                     frozenset(), holds_for_bugs(p.card, p.labels))
+                    for p in worker_pulls if p.state == "OPEN" and p.card in parked and p.card not in running]
     taken = {n for p in open_pulls for n in (p.card, *p.cards) if n is not None} | set(running)
 
     reasons = {p.number: rework_reason(p, rules.reviewer_app, required, reran) for p in worker_pulls}
@@ -199,6 +207,13 @@ def plan(*, cards: list[Card], open_pulls: list[Pull], worker_pulls: list[Pull],
             continue
         if areas & bug_held and bug:  # a bug passes ordinary cards of its area, never another bug
             notes.append(f"#{card.number} skipped — a bug in {', '.join(sorted(areas & bug_held))} already in flight")
+            continue
+        held = sorted((holder, areas & theirs) for holder, theirs, waits, holder_bug in parked_holds
+                      if areas & theirs and card.number not in waits and card.number not in pins
+                      and (holder_bug or not bug))
+        if held:
+            holder, shared = held[0]
+            notes.append(f"#{card.number} skipped — {', '.join(sorted(shared))} held by parked card #{holder}")
             continue
         launches.append(Launch(card.number, None, areas))
         wip += 1

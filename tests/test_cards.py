@@ -275,11 +275,45 @@ class ParkedTests(unittest.TestCase):
         self.assertEqual(started(launches), [(5, None)], "a parked card waits on a person, not on the lane")
         self.assertIn("#101 needs rework (changes requested) but card #1 is parked — left for a person", notes)
 
-    def test_a_parked_card_frees_its_area(self) -> None:
+    def test_a_parked_card_with_an_open_pull_request_keeps_its_area(self) -> None:
+        # the #1110/#1111 shape (10 Dec): #1110 was parked with #1136 open, its worker gone; #1111, area/core too,
+        # started ten minutes later, and their OpenSpec deltas conflicted on the same agent-loop requirement
+        parked_pr = pull(1136, 1110, labels=["lane/parked"])
+        backlog = [card(1110, "area/core", "kind/feature", "lane/parked"), card(1111, "area/core", "kind/feature"),
+                   card(1112, "area/tui")]
+        launches, notes = plan(backlog, worker_pulls=[parked_pr], parked={1110})
+        self.assertEqual(started(launches), [(1112, None)])
+        self.assertIn("#1111 skipped — area/core held by parked card #1110", notes)
+
+    def test_a_parked_card_frees_its_wip_slot_but_not_its_area(self) -> None:
+        rules = cards.Rules(1, "lunate-worker", "lunate-reviewer", "kind/bug", "area/")
         held = pull(101, 1, labels=["area/cli"])
-        launches, notes = plan([card(5, "area/cli"), card(6, "area/tui")], worker_pulls=[held], parked={1})
-        self.assertEqual(started(launches), [(5, None), (6, None)])
-        self.assertFalse([n for n in notes if "already in flight" in n])
+        launches, notes = plan([card(5, "area/cli"), card(6, "area/tui")], worker_pulls=[held], parked={1},
+                               rules=rules)
+        self.assertEqual(started(launches), [(6, None)])
+        self.assertIn("#5 skipped — area/cli held by parked card #1", notes)
+
+    def test_a_parked_card_does_not_hold_back_a_card_it_waits_on(self) -> None:
+        parked_pr = pull(861, 627)
+        backlog = [card(627, "area/core", blocked_by=(875,)), card(875, "area/core"), card(869, "area/core")]
+        launches, notes = plan(backlog, worker_pulls=[parked_pr], parked={627})
+        self.assertEqual(started(launches), [(875, None)], "#627 waits on #875, so it never holds #875 back")
+        self.assertIn("#869 skipped — area/core held by parked card #627", notes)
+
+    def test_a_bug_passes_a_parked_ordinary_card_but_not_a_parked_bug(self) -> None:
+        ordinary = pull(101, 1)
+        launches, _ = plan([card(1, "area/core"), card(5, "area/core", "kind/bug")], worker_pulls=[ordinary],
+                           parked={1})
+        self.assertEqual(started(launches), [(5, None)])
+        parked_bug = pull(102, 2)
+        launches, notes = plan([card(2, "area/core", "kind/bug"), card(6, "area/core", "kind/bug")],
+                               worker_pulls=[parked_bug], parked={2})
+        self.assertEqual(started(launches), [])
+        self.assertIn("#6 skipped — area/core held by parked card #2", notes)
+
+    def test_a_card_whose_parked_pull_request_closed_holds_nothing(self) -> None:
+        launches, _ = plan([card(1, "area/core"), card(5, "area/core")], worker_pulls=[], parked={1})
+        self.assertEqual(started(launches), [(5, None)])
 
     def test_a_parked_card_waiting_on_a_card_of_its_own_area_does_not_hold_it_back(self) -> None:
         # the #875/#627 shape: #627 is parked in area/core with its pull request #861 open, and is to be
