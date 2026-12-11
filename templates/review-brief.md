@@ -19,7 +19,7 @@ The worktree at {{WORKTREE}} is checked out at that head. The diff against `orig
    suite) only when you need it to establish a behaviour.
 4. **OpenSpec lifecycle**: a change folder under `openspec/changes/` that the PR adds must be archived in its
    **last** commit; nothing under `openspec/specs/` may be hand-edited. A behaviour fix with no OpenSpec change
-   must say why and name the requirement it restores.
+   must say why and name the requirement it restores, in its `changes/<n>.md` fragment.
    **Compare the delta** with main's spec (`git show origin/{{BASE}}:openspec/specs/<capability>/spec.md`) and
    with the other open pull requests below that change the same capabilities: a requirement this PR changes or
    removes must be one the issue asks to change, and must not contradict another open PR's delta without saying
@@ -73,6 +73,14 @@ finish the review before you run it.
 - a missing changelog fragment, or a missing or misplaced archive;
 - an OpenSpec lifecycle violation (a hand-edited spec, an archive that is not last, a delta that contradicts
   main's spec or another open PR unannounced, a spec conflict resolved by hand).
+
+**Check the committed change, never the pull request's description or the card's comments.** The worker can
+edit no description and read no card comment, so neither is evidence and neither is a fix: never
+ask the worker to update the description, reply on the card, or state something there. Anything your review
+needs to verify — a callout, a triage, why a fix has no OpenSpec change, a reference to the Decision a change
+relies on — must be in the committed change: its `changes/<n>.md` fragment or its OpenSpec proposal
+(`openspec/changes/**/proposal.md`, archived or not). Check it there. A statement missing from both is an
+acceptance check not met (or the lifecycle finding it belongs to): name the file it goes in.
 
 **A maintainer's Decision is binding.** A dated entry under the card's "## Decisions" (and a decision issue
 quoted below) settles that question: a finding that contradicts one is never blocking — not a scope violation,

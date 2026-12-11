@@ -494,6 +494,22 @@ class CardDecisionsTests(unittest.TestCase):
                       lifecycle)
         self.assertEqual(text.count("stale `## Purpose`"), 1)
 
+    def test_what_a_review_verifies_is_in_the_committed_change_never_the_pr_body_or_card_comments(self) -> None:
+        """Workers can edit no pull request description and read no card comment, so a review that asks for either
+        cannot be answered: the rendered brief sends the reviewer to `changes/<n>.md` or the OpenSpec proposal."""
+        text = self.render(self.BODY_809)
+        verdict = text[text.index("## Your verdict"):text.index("## The issue (#809)")]
+        rule = verdict[verdict.index("**Check the committed change"):verdict.index("**A maintainer's Decision")]
+        self.assertIn("never the pull request's description or the card's comments.**", rule)
+        self.assertIn("never\nask the worker to update the description, reply on the card", rule)
+        self.assertIn("a callout, a triage, why a fix has no OpenSpec change, a reference to the Decision", rule)
+        self.assertIn("its `changes/<n>.md` fragment or its OpenSpec proposal", rule)
+        self.assertIn("A statement missing from both is an\nacceptance check not met", rule)
+        checks = text[text.index("## What to check"):text.index("## Scope")]
+        self.assertIn("name the requirement it restores, in its `changes/<n>.md` fragment.", checks)
+        self.assertIn("the pull request's title or description", verdict[verdict.index("**Everything else"):],
+                      "the description itself stays non-blocking")
+
     def test_no_decisions_section_adds_nothing_and_undated_lines_are_not_decisions(self) -> None:
         self.assertEqual(review.card_decisions("## Acceptance\n\n- a\n"), "")
         self.assertEqual(review.card_decisions("## Decisions\n\n- maybe later\n"), "")
