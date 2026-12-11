@@ -51,7 +51,7 @@ the code is done and verified — nothing follows it, not a formatting run, not 
 `openspec validate --all --strict`.
 
 If the card does not change behaviour (a cleanup, docs or CI change), it needs no OpenSpec change: say why in
-your final report.
+your final report and in the changes fragment.
 
 **A conflict in `openspec/specs/**` is never resolved by hand.** Revert the archive commit (`git revert
 <archive commit>`), merge `origin/{{BASE}}` (`git merge origin/{{BASE}}`), then re-archive
@@ -64,6 +64,11 @@ specs and the code — nobody will answer them for you.
 ## The changelog
 
 {{FRAGMENT_RULE}}
+
+**Statements a reviewer needs go into the changes fragment or the proposal, not the PR body.** You cannot
+edit the pull request's description, and nobody reads the card's comments for you: a callout, a triage, why a fix
+has no OpenSpec change, the Decision a change relies on — commit it in `changes/<n>.md` or the OpenSpec
+change's `proposal.md`. The reviewer checks it there and nowhere else.
 
 ## Tests: run only the named ones
 

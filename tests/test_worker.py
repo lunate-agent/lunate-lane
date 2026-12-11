@@ -384,6 +384,17 @@ class BriefTests(unittest.TestCase):
         self.assertLess(text.index("Decision: the lane"), text.index(ISSUE["body"]))
         self.assertNotIn("Decisions this card waited on", worker.brief(self.cfg, ISSUE, pathlib.Path("/w"), None, "", True))
 
+    def test_the_brief_puts_what_a_reviewer_needs_in_the_fragment_or_proposal_not_the_pr_body(self) -> None:
+        for pr in (None, 812):
+            text = worker.brief(self.cfg, ISSUE, pathlib.Path("/w"), pr, "", True)
+            changelog = text[text.index("## The changelog"):text.index("## Tests: run only the named ones")]
+            self.assertIn("**Statements a reviewer needs go into the changes fragment or the proposal, not the PR "
+                          "body.**", changelog)
+            self.assertIn("commit it in `changes/<n>.md` or the OpenSpec\nchange's `proposal.md`", changelog)
+            self.assertIn("it needs no OpenSpec change: say why in\nyour final report and in the changes fragment.",
+                          text)
+            self.assertLess(text.index("not the PR body"), text.index(ISSUE["body"]))
+
     def test_the_brief_carries_the_spec_conflict_rule_and_asks_for_intent_decisions(self) -> None:
         text = worker.brief(self.cfg, ISSUE, pathlib.Path("/w"), None, "", True)
         self.assertIn("is never resolved by hand", text)
