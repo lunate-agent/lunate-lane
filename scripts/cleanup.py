@@ -100,8 +100,13 @@ def _remove_card(cfg: common.Config, card: int) -> list[str]:
     path = common.state_dir("worktrees") / f"issue-{card}"
     if path.exists() or path.is_symlink():
         common.inside_state(path, "worktrees")
-    if path.is_dir() and not path.is_symlink():  # a dev server or test host a session left must not outlive it
-        removed += [f"process {p}" for p in harness.stop_processes_in(path)]
+    scratch = cfg.state / "scratch" / f"issue-{card}"
+    # a dev server or test host a session left must not outlive it — in the worktree, or in the scratch directory
+    # (#1111's overlay server worked in scratch/issue-1111/ovl/work and survived the clean-up of 11 Dec)
+    for folder, area in ((path, "worktrees"), (scratch, "scratch")):
+        if folder.is_dir() and not folder.is_symlink():
+            common.inside_state(folder, area)
+            removed += [f"process {p}" for p in harness.stop_processes_in(folder)]
     if (path / ".git").exists():
         common.git(cfg.checkout, "worktree", "remove", str(path))
         removed.append(f"worktree {path}")
@@ -114,7 +119,6 @@ def _remove_card(cfg: common.Config, card: int) -> list[str]:
     if tip:
         common.git(cfg.checkout, "update-ref", "-d", branch, tip)
         removed.append(f"branch wt/issue-{card}")
-    scratch = cfg.state / "scratch" / f"issue-{card}"
     if scratch.exists() or scratch.is_symlink():
         _rmtree(scratch)
         removed.append(f"scratch {scratch}")

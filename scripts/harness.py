@@ -679,9 +679,13 @@ def lsof_path() -> str:
     raise ProcessesError(f"lsof was found neither on PATH ({os.environ.get('PATH', '')}) nor at {LSOF_FALLBACK}")
 
 
+DELETED = " (deleted)"  # how lsof (Linux /proc) marks a working directory removed from under its process
+
+
 def processes_in(path: pathlib.Path) -> dict:
-    """pid -> working directory, for every process (but this one) whose working directory is `path` or under it.
-    `lsof` that cannot be found, run, or fails says so: an unreadable process list is never "nothing there"."""
+    """pid -> working directory, for every process (but this one) whose working directory is `path` or under it,
+    deleted or not. `lsof` that cannot be found, run, or fails says so: an unreadable process list is never
+    "nothing there"."""
     root = os.path.realpath(path)
     lsof = lsof_path()
     try:
@@ -699,7 +703,10 @@ def processes_in(path: pathlib.Path) -> dict:
         if line.startswith("p"):
             pid = int(line[1:])
         elif line.startswith("n") and pid is not None and pid != os.getpid():
-            cwd = os.path.realpath(line[1:])
+            # a working directory deleted under the process: macOS's lsof names its old path as it was; others
+            # mark it "<path> (deleted)" — either way it is still inside `path`
+            name = line[1:].removesuffix(DELETED)
+            cwd = os.path.realpath(name)
             if cwd == root or cwd.startswith(root.rstrip("/") + "/"):
                 found[pid] = cwd
     return found
