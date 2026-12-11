@@ -213,7 +213,9 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
      commit on the branch on an origin ref or a pull request's head as GitHub has it. Nothing is forced
      (`git worktree remove`, the branch deleted only at the tip that was checked). Before any lane worktree goes —
      a card's, a review's, a Lunate build's — every process whose working directory is inside it (a dev server, a
-     .NET test host a session left) is stopped: SIGTERM, then SIGKILL. One that survives, or a process list `lsof`
+     .NET test host a session left) is stopped: SIGTERM, then SIGKILL; for a card, its scratch directory too, and a
+     working directory deleted under its process still counts (#1111's overlay server, working in
+     `scratch/issue-1111/ovl/work`, outlived its card). One that survives, or a process list `lsof`
      cannot read, keeps that worktree — named in the log and under "Kept by cleanup" (a review's keeps its record,
      and is tried again next tick) — while the rest of the tick goes on: other cards are still tidied, launched and
      reviewed, the release step still runs. Only that clean-up step fails, by name, at the end. A card that fails the check

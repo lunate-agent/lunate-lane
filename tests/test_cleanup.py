@@ -7,6 +7,7 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import time
@@ -129,6 +130,53 @@ class FinishedCardTests(unittest.TestCase):
             self.assertIsNone(proc.poll(), "a process working anywhere else is left alone")
         log = (self.cfg.state / "logs" / "feed.log").read_text()
         self.assertIn(f"pid {deep.pid}", log)
+
+    def test_1111s_shape_a_server_working_in_the_scratch_directory_is_stopped_even_with_its_cwd_deleted(self) -> None:
+        """#1111's overlay server (pid 32032) worked in scratch/issue-1111/ovl/work, a directory deleted under it;
+        the clean-up of 11 Dec stopped only what worked in the worktree, removed the scratch directory, and the
+        server outlived the card. Its old working directory is still the scratch directory's, deleted or not."""
+        path = self.card(1111)
+        work = self.cfg.state / "scratch" / "issue-1111" / "ovl" / "work"
+        work.mkdir(parents=True)
+        server = self.spawn(work)
+        shutil.rmtree(work)  # its working directory is gone; lsof still names the old path
+        neighbour = self.card(1112)
+        kept = self.spawn(self.cfg.state / "scratch" / "issue-1112")
+        self.states = {1111: [(1137, "MERGED")], 1112: [(1138, "OPEN")]}
+        real = harness.stop_processes_in
+        with mock.patch.object(harness, "stop_processes_in", side_effect=lambda p: real(p, grace=1.0)):
+            cleanup.tidy(self.cfg, "feed", [pull(1138, 1112)], {})
+        self.assertIsNotNone(server.wait(timeout=10), "the server in the deleted scratch directory is stopped")
+        self.assertFalse(path.exists())
+        self.assertFalse((self.cfg.state / "scratch" / "issue-1111").exists())
+        self.assertIsNone(kept.poll(), "an open card's scratch processes are left alone")
+        self.assertTrue(neighbour.exists())
+        self.assertIn(f"pid {server.pid}", self.log())
+
+    def test_a_scratch_process_it_cannot_stop_keeps_the_card_whole(self) -> None:
+        path = self.card(1113)
+        proc = self.spawn(self.cfg.state / "scratch" / "issue-1113")
+        self.states = {1113: [(1139, "MERGED")]}
+        with mock.patch.object(harness, "_running", return_value=True), mock.patch.object(os, "kill"), \
+                mock.patch.object(harness, "stop_processes_in",
+                                  side_effect=lambda p, real=harness.stop_processes_in: real(p, grace=0.2)):
+            with self.assertRaises(harness.ProcessesError):
+                cleanup.tidy(self.cfg, "feed", [], {})
+        self.assertTrue((path / ".git").exists(), "the worktree stays with the scratch directory")
+        self.assertTrue((self.cfg.state / "scratch" / "issue-1113").exists())
+        self.assertIn(f"survived SIGKILL: pid {proc.pid}", cleanup.read_held()[1113])
+
+    def test_lsof_s_deleted_marker_still_matches_the_path(self) -> None:
+        """Where lsof marks a removed working directory "<path> (deleted)" (Linux), the path still counts; a
+        deleted directory elsewhere does not."""
+        path = self.card(1114)
+        inside, elsewhere = path / "src", self.state.root / "elsewhere"
+        listing = (f"p4242\nfcwd\nn{inside} (deleted)\np4343\nfcwd\nn{elsewhere} (deleted)\n"
+                   f"p4444\nfcwd\nn{path} (deleted)\n")
+        done = subprocess.CompletedProcess([], 0, stdout=listing, stderr="")
+        with mock.patch.object(harness.subprocess, "run", return_value=done):
+            found = harness.processes_in(path)
+        self.assertEqual(sorted(found), [4242, 4444])
 
     def test_a_worktree_it_cannot_empty_is_kept_by_name_and_every_other_card_still_goes(self) -> None:
         """lsof cannot read one card's processes: that worktree stays (never removed from under a process it
