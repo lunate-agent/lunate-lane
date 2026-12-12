@@ -1232,3 +1232,23 @@ class ClosedBlockerTests(unittest.TestCase):
                                                          "nodes": [{"number": 624, "state": "CLOSED"}]}}}}
         with mock.patch.object(common, "graphql", return_value=answer):
             self.assertEqual(github.open_blockers(CFG, 860), ())
+
+
+class UnmetChecks1146Tests(unittest.TestCase):
+    """What `github.same_blocker` reads from a review body: the acceptance checks it marks not met."""
+
+    def test_the_forms_the_reviewer_and_the_lane_write(self) -> None:
+        from tests.test_feed import CHECK2_ONLY, CHECK3_FIRST, CHECK3_SECOND, CHECK3_THIRD
+
+        for body in (CHECK3_FIRST, CHECK3_SECOND, CHECK3_THIRD):
+            self.assertEqual(github.unmet_checks(body), {3})
+        self.assertEqual(github.unmet_checks(CHECK2_ONLY), {2})
+        self.assertEqual(github.unmet_checks("## Blocking (the lane)\n\n- **check 2, check 4 not met.** An acceptance"),
+                         {2, 4})
+        self.assertEqual(github.unmet_checks("- **Check 5:** not met — the run never happened"), {5})
+        self.assertEqual(github.unmet_checks("4) unmet: no benchmark"), {4})
+
+    def test_a_met_or_only_mentioned_check_is_none(self) -> None:
+        self.assertEqual(github.unmet_checks("1. **Met.** fine\n2. Met, see check 3 not being needed\n"), set())
+        self.assertEqual(github.unmet_checks("The acceptance check 3 is met by the test."), set())
+        self.assertEqual(github.unmet_checks(""), set())

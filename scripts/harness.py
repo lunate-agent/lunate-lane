@@ -1086,6 +1086,23 @@ REWORK_LIMIT = 3
 FIX_LIMIT = 6
 
 
+def cap(kind: str) -> int:
+    """The one cap of each count — 'idle', 'reworks', 'fixes', 'launch' or 'push' — for the feeder, the worker and
+    `lane.py status` alike: none of them reads a *_LIMIT on its own (#1146: status and the feeder read as if they
+    disagreed). Read at the call, so a test that patches a limit moves every reader."""
+    caps = {"idle": IDLE_RUN_LIMIT, "reworks": REWORK_LIMIT, "fixes": FIX_LIMIT, "launch": LAUNCH_LIMIT,
+            "push": PUSH_LIMIT}
+    if kind not in caps:
+        raise ValueError(f"no cap for {kind!r}")
+    return caps[kind]
+
+
+def at_cap(kind: str, count: int) -> bool:
+    """Whether `count` of `kind` has reached its cap: a round is counted when it starts, so the last one allowed
+    runs and the next one due parks the card instead."""
+    return count >= cap(kind)
+
+
 def _attempts(card: int) -> pathlib.Path:
     return common.state_dir("attempts") / f"{int(card)}.json"
 
@@ -1166,7 +1183,7 @@ def note_run(card: int, new_commit: bool) -> tuple[int, bool]:
             _note_lifted(card)
         _write_attempts(path, data)
         return 0, False
-    parked_now = data["idle_runs"] >= IDLE_RUN_LIMIT and not data["parked"]
+    parked_now = at_cap("idle", data["idle_runs"]) and not data["parked"]
     if parked_now:
         data["parked"], data["reason"] = True, "idle"
     _write_attempts(path, data)
@@ -1348,8 +1365,9 @@ def died_info() -> dict:
 
 
 def park(card: int, reason: str, detail: str = "") -> bool:
-    """Park the card for `reason` ('idle', 'reworks', 'fixes', 'secret', 'person', 'ready', 'launch', 'push'), with
-    the words a person reads in the digest (`detail`, for 'person', 'ready', 'launch' and 'push'). Returns whether it
+    """Park the card for `reason` ('idle', 'reworks', 'fixes', 'secret', 'person', 'ready', 'launch', 'push',
+    'blocker'), with the words a person reads in the digest (`detail`, for 'person', 'ready', 'launch', 'push' and
+    'blocker'). Returns whether it
     was parked just now."""
     path = _attempts(card)
     data = _read_attempts(path)
@@ -1510,7 +1528,7 @@ PARKED_WHY = {"idle": "runs with no new commit", "reworks": "rework rounds used 
               "fixes": "fix reworks used up",
               "secret": "secret-shaped text in a push", "person": "needs a person",
               "ready": "CI never ran it as ready", "manual": "parked by hand", "launch": "launch failing",
-              "push": "push failing"}
+              "push": "push failing", "blocker": "same blocker 3×"}
 
 
 def parked_line(why) -> str:

@@ -321,18 +321,28 @@ def tick(dry_run: bool = False) -> None:
             common.log(JOB, f"parked card #{launch.card} — the review of #{launch.rework_pr} says NEEDS-PERSON: "
                             f"{launch.person}")
             continue
+        if launch.blocker is not None:  # the same check unmet 3 times in a row: parked, whatever the cap (#1146)
+            if dry_run:
+                common.log(JOB, f"would park card #{launch.card} instead of a {what}")
+                continue
+            if harness.park(launch.card, "blocker", launch.blocker):
+                worker.park(cfg, launch.card, launch.rework_pr, "blocker",
+                            detail=f"the reviewer found {launch.blocker} — {github.SAME_BLOCKER_ROUNDS} reviews in "
+                                   "a row; another rework round would not deliver it either")
+            common.log(JOB, f"parked card #{launch.card} — {cards.BLOCKER}{launch.blocker} on #{launch.rework_pr}")
+            continue
         # only the reviewer's request for changes spends a review round (#58); a conflict, a red check, a queue
         # failure, an orphaned draft or a Decision is a fix, with its own larger cap — except the draft a worker
         # left on a NEEDS-PERSON that asks for nothing (#789): that goes back to it as a review round
         review = launch.reason == "changes requested" or (
             launch.reason == cards.ORPHANED and bool(launch.rework_pr)
             and harness.no_ask_on(launch.card, launch.rework_pr))
-        kind, limit, words = (("reworks", harness.REWORK_LIMIT, "rework rounds") if review else
-                              ("fixes", harness.FIX_LIMIT, "fix reworks (conflicts, red checks, unfinished drafts)"))
+        kind, words = (("reworks", "rework rounds") if review else
+                       ("fixes", "fix reworks (conflicts, red checks, unfinished drafts)"))
         rounds = 0
         if launch.rework_pr:
             rounds = (harness.rework_rounds if review else harness.fix_rounds)(launch.card, launch.rework_pr)
-        if rounds >= limit:
+        if harness.at_cap(kind, rounds):  # the same cap `lane.py status` reads
             if dry_run:
                 common.log(JOB, f"would park card #{launch.card} instead of a {what} — {rounds} {words}")
                 continue
@@ -341,7 +351,7 @@ def tick(dry_run: bool = False) -> None:
             common.log(JOB, f"parked card #{launch.card} after {rounds} {words} on #{launch.rework_pr}")
             continue
         idle = harness.idle_runs(launch.card)
-        if idle >= harness.IDLE_RUN_LIMIT:  # runs that never got far enough to finish count too
+        if harness.at_cap("idle", idle):  # runs that never got far enough to finish count too
             if dry_run:
                 common.log(JOB, f"would park card #{launch.card} instead of {what} — {idle} runs with no new commit")
                 continue

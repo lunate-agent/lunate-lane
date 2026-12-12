@@ -1346,3 +1346,153 @@ class NoAskFeedTests(unittest.TestCase):
     def test_without_it_an_orphaned_draft_is_still_a_fix(self) -> None:
         self.assertEqual(feed.main(), 0)
         self.assertEqual((harness.rework_rounds(789, 1043), harness.fix_rounds(789, 1043)), (0, 1))
+
+
+# #1153's three verdicts, cut down to the lines the lane reads (2026-12-12, at 503c3abb, b57eec9e and 674addf5)
+CHECK3_FIRST = """# Review: PR #1153
+## Acceptance checks
+
+1. **Met.** `EditMatcher.StaleRead` constructs a numbered current excerpt.
+2. **Met.** The indent tier is attempted for whitespace-significant files.
+3. **Not met — blocking.** The committed proposal states that "no rate is claimed in this change".
+
+## Blocking
+
+- **Acceptance check 3 not met:** add the observed per-arm failed-edit rates from the next benchmark run.
+"""
+CHECK3_SECOND = """# Review: REQUEST_CHANGES
+## Acceptance checks
+
+1. **Met.** The stale refusal carries the excerpt.
+2. **Met.** Tier 3 is attempted with the whitespace-significance guard.
+3. **Not met.** The committed fragment records that no instance ran.
+
+## Blocking
+
+- **Acceptance check 3 is unmet.** Run the requested SWE-bench arms and commit the measured rates.
+"""
+CHECK3_THIRD = """## Review: REQUEST_CHANGES
+### Acceptance checks
+
+1. **Met.** The refusal includes the numbered current excerpt.
+2. **Met.** Tier 3 is attempted with the uniform-offset guard.
+3. **Not met.** The committed trajectory does not establish that this measurement used the changed tool.
+
+### Blocking
+
+- **Acceptance check 3 not met:** regenerate and commit the measurement artifacts.
+"""
+CHECK2_ONLY = """## Acceptance checks
+
+1. **Met.** It is.
+2. **Not met.** The closest-region lines carry no numbers.
+3. **Met.** The rate is committed.
+"""
+
+
+class SharedCap1146Tests(unittest.TestCase):
+    """#1146 / #1153 (2026-12-12): `lane.py status` said "at the cap: the next tick parks the card" while the feeder
+    kept starting rework rounds. Both now read `harness.cap`; a card at its cap is parked, never dispatched. And the
+    reviewer finding the same acceptance check not met in three verdicts in a row parks the card at once, whatever
+    the cap ("same blocker 3×")."""
+
+    setUp = FeedTests.setUp
+    tearDown = FeedTests.tearDown
+
+    def rejected(self, head: str, body: str, reviews=()) -> github.Pull:
+        return pull(1153, 1146, head=head, reviews=[*reviews, review("CHANGES_REQUESTED", commit=head, body=body)])
+
+    def test_status_and_the_feeder_read_one_cap_and_a_card_at_it_is_parked_not_dispatched(self) -> None:
+        from scripts import lane, open_pr
+
+        github.milestone_cards.return_value = []
+        github.open_pulls.return_value = [pull(1153, 1146)]
+        for kind, limit, shape in (("reworks", "REWORK_LIMIT", self.rejected("h1", "findings")),
+                                   ("fixes", "FIX_LIMIT", pull(1153, 1146, mergeable="CONFLICTING"))):
+            with self.subTest(kind), mock.patch.object(harness, limit, 2), \
+                    mock.patch.object(open_pr, "comment") as comment:
+                (self.state.cfg.state / "attempts" / "1146.json").unlink(missing_ok=True)
+                self.started.clear()
+                github.pull.return_value = shape
+                self.assertEqual(harness.cap(kind), 2, "the patched limit is the cap every reader sees")
+                for _ in range(2):
+                    harness.note_rework(1146, 1153, review=kind == "reworks")
+                self.assertTrue(harness.at_cap(kind, 2))
+                self.assertIn("#1153 is at the cap", lane.status(1146))
+                self.assertIn("#1153: 2 of 2", lane.status(1146))
+                self.assertEqual(feed.main(), 0)
+                self.assertEqual(self.started, [], "a card at its cap is never dispatched")
+                self.assertEqual(harness.parked_details(), {1146: kind})
+                self.assertIn("(cap: 2)", comment.call_args.args[1])
+                self.assertIn(f"parked: yes — {kind}", lane.status(1146))
+        with self.assertRaises(ValueError):
+            harness.cap("rounds")
+
+    def test_1146_the_third_verdict_on_the_same_check_parks_before_the_cap(self) -> None:
+        """17:06, 17:46 and 18:57: check 3 not met each time, on three heads. Rounds 1 and 2 ran; the third verdict
+        parks the card as "same blocker 3×" though one review round is left (19:00 started round 3 instead)."""
+        from scripts import lane, open_pr
+
+        github.milestone_cards.return_value = []
+        github.open_pulls.return_value = [pull(1153, 1146)]
+        first = review("CHANGES_REQUESTED", commit="503c3abb8", body=CHECK3_FIRST)
+        second = review("CHANGES_REQUESTED", commit="b57eec9e6", body=CHECK3_SECOND)
+        comments = []
+        with mock.patch.object(open_pr, "comment", side_effect=lambda n, body: comments.append((n, body))):
+            for shape in (self.rejected("503c3abb8", CHECK3_FIRST), self.rejected("b57eec9e6", CHECK3_SECOND, [first])):
+                github.pull.return_value = shape
+                self.assertEqual(feed.main(), 0)
+                harness.note_run(1146, True)
+            self.assertEqual([l.reason for l in self.started], ["changes requested"] * 2)
+            github.pull.return_value = self.rejected("674addf54", CHECK3_THIRD, [first, second])
+            self.assertEqual(feed.main(), 0)
+            self.assertEqual(feed.main(), 0)  # said once
+        self.assertEqual(len(self.started), 2, "no third round")
+        self.assertEqual(harness.rework_rounds(1146, 1153), 2, "parked with a round left under the cap")
+        self.assertEqual(harness.parked_details(), {1146: "blocker"})
+        self.assertEqual(len(comments), 1)
+        self.assertEqual(comments[0][0], 1153)
+        self.assertIn("acceptance check 3 not met at 503c3abb, b57eec9e, 674addf5 — 3 reviews in a row", comments[0][1])
+        self.assertIn("keeps missing the same acceptance check", comments[0][1])
+        self.assertEqual(harness.parked_line((harness.attempts(1146)["reason"], harness.attempts(1146)["detail"]))
+                         .split(":")[0], "same blocker 3×")
+        self.assertIn("parked: yes — blocker", lane.status(1146))
+        self.assertIn("parked card #1146 — same blocker 3×: acceptance check 3 not met at 503c3abb, b57eec9e, "
+                      "674addf5 on #1153", (self.state.cfg.state / "logs" / "feed.log").read_text())
+
+    def test_a_dry_run_only_says_it_would_park_for_the_same_blocker(self) -> None:
+        github.milestone_cards.return_value = []
+        github.pull.return_value = pull(50, 9, head="c", reviews=[
+            review("CHANGES_REQUESTED", commit="a", body=CHECK3_FIRST),
+            review("CHANGES_REQUESTED", commit="b", body=CHECK3_SECOND),
+            review("CHANGES_REQUESTED", commit="c", body=CHECK3_THIRD)])
+        feed.tick(dry_run=True)
+        self.assertEqual((self.started, harness.parked_details()), ([], {}))
+        self.assertIn("would park card #9 instead of a rework of #50 for card #9 (same blocker 3×: acceptance check 3",
+                      (self.state.cfg.state / "logs" / "feed.log").read_text())
+
+    def test_another_check_an_approval_or_a_dismissal_in_between_is_no_run_of_three(self) -> None:
+        github.milestone_cards.return_value = []
+        github.open_pulls.return_value = [pull(1153, 1146)]
+        cases = {
+            "another check blocked in between": [("CHANGES_REQUESTED", "a", CHECK3_FIRST),
+                                                 ("CHANGES_REQUESTED", "b", CHECK2_ONLY),
+                                                 ("CHANGES_REQUESTED", "c", CHECK3_THIRD)],
+            "approved in between": [("CHANGES_REQUESTED", "a", CHECK3_FIRST), ("APPROVED", "b", "lgtm"),
+                                    ("CHANGES_REQUESTED", "c", CHECK3_THIRD)],
+            "dismissed in between": [("CHANGES_REQUESTED", "a", CHECK3_FIRST), ("DISMISSED", "b", CHECK3_SECOND),
+                                     ("CHANGES_REQUESTED", "c", CHECK3_THIRD)],
+            "a re-review of one head counts once": [("CHANGES_REQUESTED", "a", CHECK3_FIRST),
+                                                    ("CHANGES_REQUESTED", "c", CHECK3_SECOND),
+                                                    ("CHANGES_REQUESTED", "c", CHECK3_THIRD)],
+            "two verdicts only": [("CHANGES_REQUESTED", "b", CHECK3_SECOND), ("CHANGES_REQUESTED", "c", CHECK3_THIRD)],
+        }
+        for name, verdicts in cases.items():
+            with self.subTest(name):
+                (self.state.cfg.state / "attempts" / "1146.json").unlink(missing_ok=True)
+                self.started.clear()
+                github.pull.return_value = pull(1153, 1146, head="c", reviews=[review(s, commit=h, body=b)
+                                                                               for s, h, b in verdicts])
+                self.assertEqual(feed.main(), 0)
+                self.assertEqual([l.reason for l in self.started], ["changes requested"])
+                self.assertEqual(harness.parked_details(), {})
