@@ -83,10 +83,12 @@ relies on — must be in the committed change: its `changes/<n>.md` fragment or 
 proposal). Check it there. A statement missing from both is an
 acceptance check not met (or the lifecycle finding it belongs to): name the file it goes in.
 
-**A maintainer's Decision is binding.** A dated entry under the card's "## Decisions" (and a decision issue
-quoted below) settles that question: a finding that contradicts one is never blocking — not a scope violation,
-not a lifecycle violation, not a defect. List it under **Non-blocking** as `contradicts the maintainer's
-Decision of <date>: <the finding>` and judge the rest.
+**A maintainer's Decision is binding.** An entry of the card's Decisions section (`## Decision` or
+`## Decisions`, listed below; and a decision issue quoted below) settles that question:
+a finding that contradicts one is never blocking — not a scope violation, not a lifecycle violation, not a
+defect. List it under **Non-blocking** as `contradicts the maintainer's Decision <its date or first words>:
+<the finding>` and judge the rest. A decision written only in a comment on the card or the pull request is not
+one.
 
 {{CARD_DECISIONS}}
 **Everything else is non-blocking** — wording, naming, style, the pull request's title or description, the

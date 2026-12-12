@@ -20,7 +20,10 @@ be tested without a network.
             GitHub's native blocked-by and nothing else
     rework: a worker PR whose reviewer requested changes on its current head goes back to a worker on its own
             branch, before any new card, and does not add to WIP — its card is already in flight; so does a
-            stuck one, and an orphaned draft (a draft with no worker running and the card not parked)
+            stuck one, and an orphaned draft (a draft with no worker running and the card not parked); so does
+            one whose card has a Decision newer than its head commit, unless that verdict was dismissed with
+            nothing after it (a review is next, #94) or the worker answered the Decision with no code change
+            (lunate-lane#104)
     person: a request for changes whose body says NEEDS-PERSON parks the card instead of a rework
 """
 
@@ -104,7 +107,9 @@ def rework_reason(p: Pull, reviewer_app: str, required: frozenset = frozenset(),
         # with nothing to change parked it as idle). A conflict or a red check is still a worker's; a draft is marked
         # ready by the feeder (`ready_for_review`), never relaunched as orphaned.
         return stuck_reason(p, required, reviewer_app, reran)
-    if p.state == "OPEN" and p.decided_after:  # approved and green or not: the card's newest Decision comes first
+    if p.state == "OPEN" and p.decided_after and not p.decision_answered:
+        # approved and green or not: the card's newest Decision comes first — unless the worker answered it with no
+        # code change (lunate-lane#104): then a review is next, and the Decision still keeps it out of the queue
         return DECIDED + p.decided_after
     stuck = stuck_reason(p, required, reviewer_app, reran)
     if stuck:

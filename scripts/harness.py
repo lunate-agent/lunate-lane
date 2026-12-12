@@ -1200,6 +1200,24 @@ def note_rework(card: int, pr: int, review: bool = True) -> int:
     return data[kind][str(int(pr))]
 
 
+def note_no_change(card: int, charged: dict) -> None:
+    """A finished rework whose only reason was a Decision, answered with no code change (lunate-lane#104): it is
+    no rework round and no idle run. `charged` is what its launch was charged (`attempts(card)["charged"]`, read
+    before `note_launched` clears it); that is handed back, as for a launch failure (#1061)."""
+    path = _attempts(card)
+    data = _read_attempts(path)
+    data["died"] = ""  # the session ran to its end
+    charged = _charged(charged)
+    if charged.get("idle"):
+        data["idle_runs"] = max(0, data["idle_runs"] - 1)
+    if charged.get("kind") and charged.get("pr"):
+        counts, pr = data[charged["kind"]], str(charged["pr"])
+        counts[pr] = counts.get(pr, 0) - 1
+        if counts[pr] <= 0:
+            del counts[pr]
+    _write_attempts(path, data)
+
+
 def rework_rounds(card: int, pr: int) -> int:
     return _read_attempts(_attempts(card))["reworks"].get(str(int(pr)), 0)
 

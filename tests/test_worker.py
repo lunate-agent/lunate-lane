@@ -991,6 +991,99 @@ class OrphanDriveTests(DriveCase):
         self.assertIn("the session made no new commit", self.comments[0][1])
 
 
+class DecisionNoChangeDriveTests(DriveCase):
+    """lunate-lane#104, from lunate#1145 / PR #1151: a rework whose only reason is a Decision newer than the head
+    commit leaves the pull request ready, and may end with `NO-CHANGE-REQUIRED: <why>` and no commit. The lane
+    posts that, citing the Decision, requests a re-review (the bot's standing review on the head is dismissed) and
+    hands back the run's fix round and idle run: no rework round, never a draft, nothing pushed."""
+
+    DECISION = "Decision (maintainer): per ADR-0048 the overlay merges disabled; acceptance check 4 moves on."
+    WHY = "the Decision only moves acceptance check 4 to Maintainer steps; checks 1-3 are met at this head"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.dismissed = []
+        for patch in (mock.patch.object(github, "newer_decision", return_value=self.DECISION),
+                      mock.patch.object(github, "worker_report", return_value=""),
+                      mock.patch.object(open_pr, "disarm"),
+                      mock.patch.object(identity, "installation_token", return_value="reviewer-token"),
+                      mock.patch.object(worker.review, "dismiss_standing",
+                                        side_effect=lambda cfg, n, head, token, message: self.dismissed.append(
+                                            (n, head, message)) or [6312718895])):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def launch(self, sha, *reviews, **over):
+        """As the feeder launches a Decision rework: an idle run and a fix charged, then the pull request read."""
+        harness.note_attempt(3)
+        harness.note_rework(3, 77, review=False)
+        return mock.patch.object(github, "pull", return_value=pull(77, 3, head=sha, node_id="PR_77", reviews=reviews,
+                                                                   committed="2026-12-12T11:29:33Z", **over))
+
+    def test_no_change_required_is_posted_and_re_reviewed_and_is_no_rework_round(self) -> None:
+        sha = self.push_branch("wt/issue-3", "first.cs")
+        with self.launch(sha), self.fake_session(commit=False, text="checked.\\nNO-CHANGE-REQUIRED: " + self.WHY):
+            self.assertEqual(worker.drive(self.cfg, 3, 77), 0)
+        self.assertEqual(self.drafted, [], "never made a draft")
+        open_pr.disarm.assert_called_once_with(77, "PR_77")
+        self.assertEqual(self.dispatched, [], "nothing pushed, not re-armed")
+        (number, body), = self.comments
+        self.assertEqual(number, 77)
+        self.assertIn(github.NO_CHANGE, body)
+        self.assertIn("> " + self.DECISION, body)
+        self.assertIn(self.WHY, body)
+        self.assertEqual(self.dismissed, [(77, sha, f"Re-review requested: the worker answered the Decision with no "
+                                                     f"code change at {sha[:8]}")])
+        self.assertEqual((harness.idle_runs(3), harness.fix_rounds(3, 77), harness.rework_rounds(3, 77)), (0, 0, 0))
+        log = (self.cfg.state / "logs" / "worker-3.log").read_text()
+        self.assertIn(f"#77 stays ready, auto-merge off: a Decision newer than {sha[:8]} is the only reason", log)
+        self.assertIn("no code change required for its Decision — posted, re-review requested (dismissed 6312718895); "
+                      "not a rework round, the pull request stays ready", log)
+
+    def test_the_brief_offers_the_no_change_ending_only_for_a_decision_alone(self) -> None:
+        sha = self.push_branch("wt/issue-3", "first.cs")
+        seen = []
+        with self.launch(sha), self.fake_session(commit=False, text="NO-CHANGE-REQUIRED: " + self.WHY), \
+                mock.patch.object(worker, "brief", side_effect=lambda cfg, issue, wt, pr, findings, *a: seen.append(
+                    findings) or "brief"):
+            worker.drive(self.cfg, 3, 77)
+        self.assertIn("### If the Decision asks for no change to this branch", seen[0])
+        self.assertIn("`NO-CHANGE-REQUIRED: <why, quoting the Decision>`", seen[0])
+
+    def test_a_decision_rework_that_commits_is_an_ordinary_fix_and_stays_ready(self) -> None:
+        sha = self.push_branch("wt/issue-3", "first.cs")
+        with self.launch(sha), self.fake_session(commit=True):
+            self.assertEqual(worker.drive(self.cfg, 3, 77), 0)
+        self.assertEqual((self.drafted, self.dispatched, self.dismissed), ([], [True], []))
+        self.assertEqual(harness.fix_rounds(3, 77), 1, "a real change is a fix rework, as before")
+
+    def test_with_a_request_for_changes_too_it_is_a_draft_and_the_line_is_not_enough(self) -> None:
+        sha = self.push_branch("wt/issue-3", "first.cs")
+        with self.launch(sha, review("CHANGES_REQUESTED", commit=sha)), \
+                self.fake_session(commit=False, text="NO-CHANGE-REQUIRED: " + self.WHY):
+            self.assertEqual(worker.drive(self.cfg, 3, 77), 1)
+        self.assertEqual(self.drafted, [77])
+        self.assertEqual(self.dismissed, [])
+        self.assertNotIn(github.NO_CHANGE, self.comments[0][1])
+        self.assertIn("the session made no new commit", self.comments[0][1])
+        self.assertEqual(harness.idle_runs(3), 1)
+
+    def test_a_head_that_moved_during_the_run_gets_the_ordinary_finish(self) -> None:
+        sha = self.push_branch("wt/issue-3", "first.cs")
+        started = []
+        before = pull(77, 3, head=sha, node_id="PR_77", committed="2026-12-12T11:29:33Z")
+        after = pull(77, 3, head="f" * 40, node_id="PR_77", committed="2026-12-12T11:29:33Z")
+        harness.note_attempt(3)
+        harness.note_rework(3, 77, review=False)
+        launched = harness.note_launched
+        with mock.patch.object(github, "pull", side_effect=lambda cfg, n: after if started else before), \
+                mock.patch.object(harness, "note_launched", side_effect=lambda n: started.append(n) or launched(n)), \
+                self.fake_session(commit=False, text="NO-CHANGE-REQUIRED: " + self.WHY):
+            worker.drive(self.cfg, 3, 77)
+        self.assertEqual(self.dismissed, [])
+        self.assertIn("NO-CHANGE-REQUIRED not posted", (self.cfg.state / "logs" / "worker-3.log").read_text())
+
+
 class ReadyRunDriveTests(DriveCase):
     def test_ci_never_running_it_as_ready_parks_the_card_by_name_and_still_posts_the_report(self) -> None:
         reason = "#77: the ready CI run on 3d35f9855 was cancelled again after one draft/ready toggle (run(s) 9)"

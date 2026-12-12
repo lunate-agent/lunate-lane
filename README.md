@@ -117,7 +117,8 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
      rounds), or when one pull request has gone back to a worker six times for anything else — a conflict with
      main, a red required check, a queue conflict or failure, an orphaned draft, a newer Decision (fix reworks, #58:
      a worker resolves those unaided, so they do not spend the review budget, but a branch that keeps pushing red
-     commits is still stopped). The feeder parks it instead of starting the next one. The feeder no longer starts or reworks a parked card, its
+     commits is still stopped). A Decision rework answered with no code change counts as neither a fix nor an
+     idle run (lunate-lane#104, below). The feeder parks it instead of starting the next one. The feeder no longer starts or reworks a parked card, its
      open pull request no longer counts toward WIP (it still holds its areas, see **limits**), the run that parked it says so once in a comment on the pull
      request (on the issue if there is none), and the digest lists it. A new commit resets the idle-run count (and
      lifts an idle park) but not the rework rounds or fix reworks. Every count is taken when the feeder launches a run, before
@@ -183,8 +184,19 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
      head — one left on an older head keeps GitHub's reviewDecision from approving (#839). A dismissal GitHub
      refuses because the review is dismissed already counts as done (logged as info). A refusal is logged and
      the tick goes on.
-   - **a newer Decision reworks first**: when the card's `## Decisions` has an entry that first appeared (by the
-     card's edit history; an entry's date has no time of day) after the pull request's head commit, the pull
+   - **where a Decision lives**: a maintainer's Decision on a card is an entry of the card body's Decisions
+     section, and nothing else (lunate-lane#104). That section is the one source for routing, the worker's
+     brief and the reviewer's brief, which share one parser (`github.decision_entries`): a heading `## Decision`
+     or `## Decisions`, with anything after it (`## Decision (maintainer)`), whose entries are its list items,
+     dated or not, each with its indented continuation lines, and its paragraphs. A sub-heading inside it is not
+     an entry. When an entry appeared comes from the card's edit history, never from a date written in it.
+     A `Decision:` comment on the card or on the pull request is read by nothing: write it into the card. (A
+     closed `kind/decision` issue the card waited on is quoted in both briefs from its maintainer's `Decision:`
+     comment; that is settled before the card starts, so it never routes a pull request.) Before #104, routing
+     and the reviewer's list read only dated list items under exactly `## Decisions`: #1145's
+     `## Decision (maintainer)` paragraph was in neither.
+   - **a newer Decision reworks first**: when the card's Decisions section has an entry that first appeared
+     after the pull request's head commit, the pull
      request is due for a rework that carries it out — approved and green or not. It is not enqueued, armed
      auto-merge is turned off, and the rework brief quotes the entry (#839 would have merged without #624's
      newest decision). An approval on the head submitted after the entry appeared — the reviewer bot's or a
@@ -192,11 +204,26 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
      is answered by approving the head as it is, so no rework is launched, and the feeder's log says
      `#N: its Decision needs no rework — approved at <time> by <login>, after <entry>`. A request for changes
      clears nothing; with no approval after it, the Decision still reworks.
+     When that Decision is the rework's only reason (no request for changes, not stuck, not a draft), the
+     worker leaves the pull request ready with auto-merge off, and may conclude that no code change is required
+     (lunate-lane#104: #1145's Decision only moved acceptance check 4 to `## Maintainer steps`). It then makes no
+     commit and ends its report with `NO-CHANGE-REQUIRED: <why>`. The lane posts that on the pull request as a
+     worker session comment that cites the Decision and carries `**No code change required**`, and requests a
+     re-review: the bot's standing review on the head is dismissed ("Re-review requested: …"), so the review tick
+     reviews the head again. The run's fix and idle run are handed back: it is no rework round, and the pull
+     request was never a draft. The feeder reads the comment, if it is newer than the Decision: no rework, but
+     the Decision still holds it (not enqueued, auto-merge off), and the log says `#N: its Decision was answered
+     with no code change at <time> — no rework; it waits on a review newer than the Decision before it is
+     enqueued`. The re-review's approval then clears the Decision; its request for changes is an ordinary rework
+     round. A worker that changes something instead pushes as usual (a fix rework). The line counts only with no
+     commit, a clean session, and the pull request still open, ready and at the same head; otherwise the run
+     finishes as any rework that made no commit.
    - **a dismissed verdict is reviewed again, not reworked**: when the newest review on the pull request is the
      reviewer bot's, dismissed, at the current head, with nothing after it (a maintainer withdrew the verdict,
      usually with a Decision), the next step is a review: the feeder launches no worker (#1089: three reworks
      with nothing to change parked the card as idle), marks a draft ready with auto-merge off, and the review tick
-     reviews the head. A conflict or a red check still goes to a worker; a new commit is the ordinary rule again.
+     reviews the head. That holds even when a Decision is newer than the head commit (lunate-lane#104): the
+     review reads it, and the Decision keeps the pull request out of the queue until an approval newer than it. A conflict or a red check still goes to a worker; a new commit is the ordinary rule again.
      Likewise a draft whose head carries a standing approval (a rework that changed nothing left it a draft) is
      marked ready and then enqueued, not relaunched as an orphaned draft.
      If the worker armed auto-merge on it (it does when it marks a pull request ready), GitHub's auto-merge

@@ -51,10 +51,12 @@ def decide_all(cfg: common.Config) -> tuple[list[cards.Launch], list[str], list[
     pulls = github.open_pulls(cfg)
     worker_pulls = [github.pull(cfg, p.number) for p in pulls if p.author == cfg.worker_app]
     # the card's newest Decision, when it came after the head commit: a rework, never an enqueue first (#839) —
-    # unless an approval on the head came after it (lunate-lane#96), which the log names
+    # unless an approval on the head came after it (lunate-lane#96), which the log names; a worker's answer of no
+    # code change (lunate-lane#104) stops the reworks but not the hold: a review is next
     triggers = {p.number: github.decision_trigger(cfg, p) for p in worker_pulls
                 if p.state == "OPEN" and p.card is not None and p.card not in running}
-    worker_pulls = [dataclasses.replace(p, decided_after=triggers[p.number][0]) if p.number in triggers else p
+    worker_pulls = [dataclasses.replace(p, decided_after=triggers[p.number][0],
+                                        decision_answered=triggers[p.number][2]) if p.number in triggers else p
                     for p in worker_pulls]
     pins = cards.load_pins(cfg.pins)
     required = github.required_checks(cfg)
@@ -62,7 +64,10 @@ def decide_all(cfg: common.Config) -> tuple[list[cards.Launch], list[str], list[
     launches, notes = cards.plan(cards=milestone, open_pulls=pulls, worker_pulls=worker_pulls, running=running,
                                  rules=rules(cfg), pins=pins, parked=parked, required=required, reran=reran)
     notes = notes + [f"#{number}: its Decision needs no rework — {cleared}"
-                     for number, (_, cleared) in sorted(triggers.items()) if cleared]
+                     for number, (_, cleared, _) in sorted(triggers.items()) if cleared]
+    notes = notes + [f"#{number}: its Decision was {answered} — no rework; it waits on a review newer than the "
+                     f"Decision before it is enqueued"
+                     for number, (_, _, answered) in sorted(triggers.items()) if answered]
     rerun = [p for p in worker_pulls if p.state == "OPEN" and not p.draft and p.card not in running
              and p.card not in parked and (p.number, p.head) not in reran
              and github.failure_kind(p, required) == "infra"]
@@ -380,6 +385,8 @@ def tick(dry_run: bool = False) -> None:
         open_pr.disarm(p.number, p.node_id)
         common.log(JOB, f"turned auto-merge off on {what} — "
                         + ("it is enqueued once approved after they close" if p.waits_on else
+                           "it is reviewed and enqueued again once approved after the Decision"
+                           if p.decided_after and p.decision_answered else
                            "it is reworked first, then reviewed and enqueued again" if p.decided_after else
                            "it is enqueued once the release has merged"))
     # after the launches, so a cleanup that fails never holds work back — it still fails the tick, by name. One

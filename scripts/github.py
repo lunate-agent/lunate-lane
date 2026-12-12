@@ -83,6 +83,7 @@ class Pull:
     waits_on: tuple = ()  # open issues its card is blocked by: not reviewed, not armed, not enqueued until they close
     committed: str = ""  # the head commit's committedDate (ISO)
     decided_after: str = ""  # the card's newest Decision entry, when it appeared after `committed` (feed sets it)
+    decision_answered: str = ""  # a worker's "no code change required" for `decided_after`, posted after it appeared
 
     @property
     def capabilities(self) -> frozenset:
@@ -568,26 +569,65 @@ def person_approved(p: Pull, reviewer: str) -> str:
     return people[-1] if people else ""
 
 
-DECISION_ENTRY = re.compile(r"^\s*[-*]\s*\**(\d{4}-\d{2}-\d{2})\b")
+# The card body's Decisions section is the one source of a maintainer's Decisions for routing, the worker's brief and
+# the reviewer's brief (lunate-lane#104). Its heading is `## Decision` or `## Decisions`, with anything after it
+# (#1145 wrote `## Decision (maintainer)`); its entries are its list items, dated or not, each with its continuation
+# lines, and its paragraphs. When an entry appeared comes from the card's edit history, never from a date in it.
+DECISIONS_HEADING = re.compile(r"^##\s+decisions?\b", re.IGNORECASE)
+DECISION_ITEM = re.compile(r"^ ?[-*+]\s+")
 CARD_EDITS = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){issue(number:$n){
 createdAt body userContentEdits(first:100){pageInfo{hasNextPage} nodes{editedAt diff}}}}}"""
 
 
 def decision_entries(body: str) -> list[str]:
-    """The dated list items under the card's `## Decisions`, each as its first line."""
-    entries, inside = [], False
+    """The entries of the card's Decisions section (see `DECISIONS_HEADING`), each verbatim, its lines joined by
+    newlines: every top-level list item with its indented continuation lines, and every paragraph. A sub-heading
+    inside the section is not an entry."""
+    entries: list[str] = []
+    current: list[str] = []
+    kind, inside = "", False
+
+    def flush() -> None:
+        nonlocal current, kind
+        if current:
+            entries.append("\n".join(current))
+        current, kind = [], ""
+
     for line in (body or "").splitlines():
         if line.startswith("## "):
-            inside = line.strip().lower() == "## decisions"
-        elif inside and DECISION_ENTRY.match(line):
-            entries.append(line.strip())
+            flush()
+            inside = bool(DECISIONS_HEADING.match(line))
+            continue
+        if not inside:
+            continue
+        if not line.strip():
+            if kind == "paragraph":
+                flush()
+            continue
+        if DECISION_ITEM.match(line):
+            flush()
+            current, kind = [line.rstrip()], "item"
+        elif kind == "item" and line.startswith((" ", "\t")):
+            current.append(line.rstrip())
+        elif line.lstrip().startswith("#"):
+            flush()
+        elif kind == "paragraph":
+            current.append(line.rstrip())
+        else:
+            flush()
+            current, kind = [line.rstrip()], "paragraph"
+    flush()
     return entries
 
 
+def _flat(text: str) -> str:
+    return " ".join(str(text).split())
+
+
 def decision_times(cfg: common.Config, card: int) -> list[tuple[str, str]]:
-    """(entry, when it first appeared on the card) for each dated `## Decisions` entry in the card's body now. An
-    entry's own date has no time of day, so the time comes from the card's edit history: the first edit whose text
-    holds the entry. One that is in no recorded edit dates from the card's creation."""
+    """(entry, when it first appeared on the card) for each entry of the card's Decisions section now, the entry on
+    one line. The time comes from the card's edit history: the first edit whose text holds the entry. One that is in
+    no recorded edit dates from the card's creation."""
     data = common.graphql(CARD_EDITS, owner=cfg.owner, name=cfg.name, n=int(card))
     issue = (data.get("repository") or {}).get("issue")
     if not issue:
@@ -598,9 +638,10 @@ def decision_times(cfg: common.Config, card: int) -> list[tuple[str, str]]:
     history = sorted(((str(e["editedAt"]), str(e.get("diff") or "")) for e in edits["nodes"]), key=lambda e: e[0])
     out = []
     for entry in decision_entries(issue.get("body") or ""):
-        key = " ".join(entry.split())[:120]
-        when = next((at for at, text in history if key in " ".join(text.split())), str(issue["createdAt"]))
-        out.append((entry, when))
+        flat = _flat(entry)
+        key = flat[:120]
+        when = next((at for at, text in history if key in _flat(text)), str(issue["createdAt"]))
+        out.append((flat, when))
     return out
 
 
@@ -612,31 +653,61 @@ def newer_decision(cfg: common.Config, p: Pull) -> str:
     return decision_trigger(cfg, p)[0]
 
 
-def decision_trigger(cfg: common.Config, p: Pull) -> tuple[str, str]:
-    """(Decision, cleared): the card's newest Decision entry that appeared after the head commit, as `Decision` when
-    it still asks for a rework, or as `cleared` — 'approved at <time> by <login>, after <entry>' — when the head
-    carries an approval submitted after it appeared (lunate-lane#96). A Decision that asks for no change (#1089:
-    "the Purpose line stands") is answered by approving the head as it is; a rework would have nothing to do, make
-    no commit, and park the card as idle — and turning the approved pull request into a draft takes it out of the
-    merge queue. Any standing APPROVED review on the head counts, the reviewer bot's or a person's: its brief, or
-    the person, read the Decision. A request for changes clears nothing, and with no approval after it the
-    Decision still reworks. ('', '') when no Decision is newer than the head commit."""
+NO_CHANGE = "**No code change required**"  # the worker's answer to a Decision that asks for nothing in the branch
+NO_CHANGE_LINE = re.compile(r"^[ \t>*_`]*NO-CHANGE-REQUIRED[*_`]*[ \t]*:[*_`]*[ \t]*(\S.*)$", re.MULTILINE)
+
+
+def no_change_reason(report: str) -> str | None:
+    """The worker's `NO-CHANGE-REQUIRED: <why>`, if its final message has one with a reason, else None."""
+    found = NO_CHANGE_LINE.findall(report or "")
+    return found[-1].strip() if found else None
+
+
+def decision_answer(cfg: common.Config, number: int, since: datetime.datetime) -> str:
+    """When the worker identity last answered the pull request's Decision with no code change (a comment carrying
+    `NO_CHANGE`) after `since`, as an ISO time, or ''."""
+    data = common.graphql(REPORT, owner=cfg.owner, name=cfg.name, n=int(number))
+    node = (data.get("repository") or {}).get("pullRequest")
+    if not node:
+        raise GhError(f"pull request #{number} was not found in {cfg.slug}")
+    times = [at for c in node["comments"]["nodes"]
+             if login(c.get("author")) == cfg.worker_app and NO_CHANGE in str(c.get("body") or "")
+             for at in (_when(str(c.get("createdAt") or "")),) if at is not None and at > since]
+    return max(times).strftime("%Y-%m-%dT%H:%M:%SZ") if times else ""
+
+
+def decision_trigger(cfg: common.Config, p: Pull) -> tuple[str, str, str]:
+    """(Decision, cleared, answered) for the card's newest Decision entry that appeared after the head commit.
+
+    `cleared` — 'approved at <time> by <login>, after <entry>' — when the head carries an approval submitted after it
+    appeared (lunate-lane#96): a Decision that asks for no change (#1089: "the Purpose line stands") is answered by
+    approving the head as it is. Any standing APPROVED review on the head counts, the reviewer bot's or a person's:
+    its brief, or the person, read the Decision. Decision is '' then.
+
+    `answered` — 'answered with no code change at <time>' — when, with no such approval, the worker answered it with
+    no code change after it appeared (lunate-lane#104: #1145's Decision only moved an acceptance check to
+    `## Maintainer steps`). Decision stays set: the pull request is still not enqueued and stays unarmed, but it is
+    not reworked again; a review is next, and an approval then clears it, a request for changes is a rework round.
+
+    Otherwise the Decision still asks for a rework. A request for changes clears nothing. ('', '', '') when no
+    Decision is newer than the head commit."""
     if p.card is None or not p.committed:
-        return "", ""
+        return "", "", ""
     committed = _when(p.committed)
     if committed is None:
-        return "", ""
+        return "", "", ""
     later = [(_when(when) or committed, entry) for entry, when in decision_times(cfg, p.card)]
     later = [(when, entry) for when, entry in later if when > committed]
     if not later:
-        return "", ""
+        return "", "", ""
     when, entry = max(later)
     approvals = [(at, r.author) for r in p.reviews if r.commit == p.head and r.state == "APPROVED"
                  for at in (_when(r.submitted),) if at is not None and at > when]
     if approvals:
         at, who = max(approvals)
-        return "", f"approved at {at.strftime('%Y-%m-%dT%H:%M:%SZ')} by {who}, after {entry[:120]}"
-    return entry, ""
+        return "", f"approved at {at.strftime('%Y-%m-%dT%H:%M:%SZ')} by {who}, after {entry[:120]}", ""
+    answered = decision_answer(cfg, p.number, when)
+    return entry, "", f"answered with no code change at {answered}" if answered else ""
 
 
 def superseded_by_person(p: Pull, reviewer: str) -> tuple[str, tuple[int, ...]]:
@@ -677,7 +748,7 @@ pullRequest(number:$n){state mergeCommit{oid parents(first:3){totalCount}}}}}"""
 
 
 REPORT = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){
-comments(last:50){nodes{author{login} body}}}}}"""
+comments(last:50){nodes{author{login} body createdAt}}}}}"""
 
 
 def worker_report(cfg: common.Config, number: int) -> str:
