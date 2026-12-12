@@ -493,7 +493,8 @@ class CardDecisionsTests(unittest.TestCase):
         verdict = text[text.index("## Your verdict"):text.index("## The issue (#809)")]
         self.assertIn("**A maintainer's Decision is binding.**", verdict)
         self.assertIn("a finding that contradicts one is never blocking — not a scope violation", verdict)
-        self.assertIn("`contradicts the maintainer's\nDecision of <date>: <the finding>`", verdict)
+        self.assertIn("`contradicts the maintainer's Decision <its date or first words>:\n<the finding>`", verdict)
+        self.assertIn("A decision written only in a comment on the card or the pull request is not\none.", verdict)
         self.assertIn(entry, verdict, "the Decision is weighed where the findings are")
         self.assertIn("The ADR renumbering to 0037 stays in this pull request", verdict)
         self.assertIn("adr/0037", self.FINDING_848)  # the finding this Decision makes non-blocking
@@ -524,9 +525,12 @@ class CardDecisionsTests(unittest.TestCase):
         self.assertIn("the pull request's title or description", verdict[verdict.index("**Everything else"):],
                       "the description itself stays non-blocking")
 
-    def test_no_decisions_section_adds_nothing_and_undated_lines_are_not_decisions(self) -> None:
+    def test_no_decisions_section_adds_nothing_and_every_entry_of_one_is_listed(self) -> None:
+        """lunate-lane#104: the brief lists what routing reads (`github.decision_entries`), undated entries too —
+        #1145's `## Decision (maintainer)` paragraph had no date and was missing from both."""
         self.assertEqual(review.card_decisions("## Acceptance\n\n- a\n"), "")
-        self.assertEqual(review.card_decisions("## Decisions\n\n- maybe later\n"), "")
+        self.assertEqual(review.card_decisions("## Decisions\n\n- maybe later\n").strip().splitlines()[-1],
+                         "- maybe later")
         two = review.card_decisions("## Decisions\n- 2026-11-12: one\n  continued\n- **2026-11-13**: two\n## Next\n- 2026-11-14: not\n")
         self.assertEqual(two.strip().splitlines()[2:], ["- 2026-11-12: one", "  continued", "- **2026-11-13**: two"])
 

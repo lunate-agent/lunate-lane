@@ -206,9 +206,9 @@ def post(cfg: common.Config, p: github.Pull, event: str, body: str, model: str) 
 SUPERSEDED = "superseded by re-review under the calibrated brief"
 
 
-def dismiss_standing(cfg: common.Config, number: int, head: str, token: str) -> list[int]:
-    """Dismiss the reviewer identity's approvals and requests for changes on `head`, as that identity. Returns the
-    dismissed review ids. A listing that may be cut off is refused."""
+def dismiss_standing(cfg: common.Config, number: int, head: str, token: str, message: str = SUPERSEDED) -> list[int]:
+    """Dismiss the reviewer identity's approvals and requests for changes on `head`, as that identity, with
+    `message`. Returns the dismissed review ids. A listing that may be cut off is refused."""
     reviews = common.rest(token, "GET", f"/repos/{cfg.slug}/pulls/{int(number)}/reviews?per_page=100")
     if not isinstance(reviews, list):
         raise ReviewError(f"#{number}'s reviews came back as something other than a list")
@@ -218,7 +218,7 @@ def dismiss_standing(cfg: common.Config, number: int, head: str, token: str) -> 
                 and r.get("commit_id") == head and r.get("state") in ("APPROVED", "CHANGES_REQUESTED")]
     for review_id in standing:
         common.rest(token, "PUT", f"/repos/{cfg.slug}/pulls/{int(number)}/reviews/{review_id}/dismissals",
-                    {"message": SUPERSEDED, "event": "DISMISS"})
+                    {"message": message, "event": "DISMISS"})
     return standing
 
 
@@ -260,24 +260,15 @@ def rereview(cfg: common.Config, number: int, actor: str = "") -> tuple[str, str
 VERDICT_PYTHON = "/usr/bin/python3"
 
 
-DECISION_ENTRY = re.compile(r"^\s*[-*]\s*\**\d{4}-\d{2}-\d{2}\b")
-
-
 def card_decisions(body: str) -> str:
-    """The card's own `## Decisions` entries (dated list items), verbatim, for the verdict section of the brief —
-    where a finding is weighed against them — or '' when the card has none. #809's 2026-11-14 entry kept #848's ADR
-    renumbering in scope; the review had flagged it as a scope violation."""
-    lines, inside, entries = (body or "").splitlines(), False, []
-    for line in lines:
-        if line.startswith("## "):
-            inside = line.strip().lower() == "## decisions"
-            continue
-        if inside and line.strip():
-            if DECISION_ENTRY.match(line) or (entries and line.startswith((" ", "\t"))):
-                entries.append(line.rstrip())
+    """The entries of the card's Decisions section, verbatim, for the verdict section of the brief — where a finding
+    is weighed against them — or '' when the card has none. The same entries routing reads (`github.decision_entries`,
+    lunate-lane#104: #1145's `## Decision (maintainer)` paragraph was in neither). #809's 2026-11-14 entry kept #848's
+    ADR renumbering in scope; the review had flagged it as a scope violation."""
+    entries = github.decision_entries(body)
     if not entries:
         return ""
-    return ("The card's dated Decisions, verbatim — binding over any finding that contradicts them:\n\n"
+    return ("The card's Decisions, verbatim — binding over any finding that contradicts them:\n\n"
             + "\n".join(entries) + "\n")
 
 

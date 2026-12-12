@@ -8,7 +8,8 @@ brief, and runs the session. The pull request is opened as a draft, without auto
 has its first commit, so the worker can name its changelog fragment after it. When the session ends with commits
 the branch is pushed again and — only if the run was clean — marked ready, then armed. A stalled, failed or dirty
 run leaves it a draft and unarmed with a comment saying why; the orchestrator takes it from there. A rework
-returns its pull request to draft before the session.
+returns its pull request to draft before the session — except one whose only reason is a newer Decision, which
+stays ready, unarmed, and may end with `NO-CHANGE-REQUIRED: <why>` and no commit (lunate-lane#104).
 """
 
 from __future__ import annotations
@@ -26,7 +27,8 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from scripts import cards, common, dispatch_card, github, harness, open_pr, parked, release, secret_scan  # noqa: E402
+from scripts import (cards, common, dispatch_card, github, harness, identity, open_pr, parked, release,  # noqa: E402
+                     review, secret_scan)
 from scripts.common import GitError, LaneError  # noqa: E402
 
 COMMENT_LIMIT = 60000
@@ -230,7 +232,7 @@ def rework_brief(cfg: common.Config, pr: int, worktree: pathlib.Path | None = No
         sections.append("### The reviewer requested changes\n\n" + found[-1].strip())
     newer = github.newer_decision(cfg, p)
     if newer:  # a maintainer decided after the last commit: carry it out before this can merge
-        sections.append("### A maintainer decided something after your last commit\n\nThe card's `## Decisions` "
+        sections.append("### A maintainer decided something after your last commit\n\nThe card's Decisions section "
                         "has an entry added after this branch's head was committed. It is binding: carry it out "
                         "(the whole card, with its Decisions, is below), then end with your report.\n\n> " + newer)
     stuck = github.stuck_reason(p, required, cfg.reviewer_app, harness.reran())
@@ -288,6 +290,31 @@ def rework_brief(cfg: common.Config, pr: int, worktree: pathlib.Path | None = No
         raise LaneError(f"#{pr} has no request for changes on its head {p.head[:8]}, is not stuck and is not a "
                         "draft — nothing to rework")
     return "\n\n".join(sections), resume
+
+
+def decision_only(cfg: common.Config, pr: int) -> tuple[str, github.Pull | None]:
+    """(the Decision, the pull request) when a Decision newer than the head commit is the only reason this pull
+    request goes back to a worker: open and ready, no standing request for changes, not stuck, its verdict not
+    dismissed with nothing after it (that is a review, #94). ('', None) otherwise. Such a rework may end with no
+    code change (lunate-lane#104): the pull request stays ready, and the run is no rework round."""
+    p = github.pull(cfg, pr)
+    if p.state != "OPEN" or p.draft or github.verdict(p, cfg.reviewer_app) == "CHANGES_REQUESTED":
+        return "", None
+    if github.review_due_after_dismissal(p, cfg.reviewer_app):
+        return "", None
+    if github.stuck_reason(p, github.required_checks(cfg), cfg.reviewer_app, harness.reran()):
+        return "", None
+    newer = github.newer_decision(cfg, p)
+    return (newer, p) if newer else ("", None)
+
+
+NO_CHANGE_BRIEF = (
+    "### If the Decision asks for no change to this branch\n\nThe Decision is the only reason for this run, and the "
+    "pull request stays ready while you work. Read the Decision against the branch. If the branch already does what "
+    "it says (for example, it only moves an acceptance check to `## Maintainer steps`, or confirms what the branch "
+    "does), make no commit and end your report with one line `NO-CHANGE-REQUIRED: <why, quoting the Decision>`. "
+    "The lane posts it on the pull request and asks for a new review; that is no rework round. If the Decision asks "
+    "for any change — code, specs, tests, the changes fragment or the proposal — make it and commit as usual.")
 
 
 def brief(cfg: common.Config, issue: dict, worktree: pathlib.Path, pr: int | None, findings: str,
@@ -491,7 +518,15 @@ def drive(cfg: common.Config, number: int, rework_pr: int | None) -> int:
         start_at_head(cfg, worktree, number, rework_pr, job)
     issue = dispatch_card.card(cfg.checkout, number)
     findings, resume = rework_brief(cfg, rework_pr, worktree) if rework_pr else ("", False)
-    if rework_pr:
+    decision, decided = decision_only(cfg, rework_pr) if rework_pr else ("", None)
+    if decided is not None:
+        # only a Decision: it stays ready, unarmed (the reviewer skips it while this worker runs), and the run may
+        # answer it with no code change (lunate-lane#104)
+        open_pr.disarm(rework_pr, decided.node_id)
+        findings += "\n\n" + NO_CHANGE_BRIEF
+        common.log(job, f"#{rework_pr} stays ready, auto-merge off: a Decision newer than {decided.head[:8]} is the "
+                        f"only reason for this run — {decision[:120]}")
+    elif rework_pr:
         # back to draft before the session: CI's heavy legs and the reviewer wait for the clean finish (#5)
         open_pr.return_to_draft(f"wt/issue-{number}", rework_pr)
         rounds = harness.rework_rounds(number, rework_pr)  # counted before this run started (feed, main)
@@ -541,6 +576,7 @@ def drive(cfg: common.Config, number: int, rework_pr: int | None) -> int:
     session = dict(cfg=cfg, model=cfg.worker_model, worktree=worktree, scratch=scratch, log_path=session_log,
                    extra_env={"LANE_PR_FILE": str(pr_file)}, on_tick=open_early, branch=f"wt/issue-{number}",
                    on_start=lambda pgid, sid: harness.note_session(number, driver, pgid, sid), harness=use)
+    charged = harness.attempts(number)["charged"]  # what this run cost: handed back if it answers with no change
     harness.note_launched(number)  # from here a failure is the run's own; before it, the launch's (#1061)
     try:
         outcome = harness.run_session(prompt=text, **session)
@@ -572,7 +608,8 @@ def drive(cfg: common.Config, number: int, rework_pr: int | None) -> int:
     harness.note_session_stat(harness=use, card=number, pr=rework_pr or opened["pr"], kind=kind,
                               new_commit=new_commit, spend=spend, rc=outcome.rc, stalled=outcome.stalled,
                               model=cfg.worker_model)
-    return finish(cfg, number, worktree, outcome, start_head, session_log, resume, failing)
+    return finish(cfg, number, worktree, outcome, start_head, session_log, resume, failing,
+                  decision=decision, rework_pr=rework_pr, charged=charged)
 
 
 def harness_for(cfg: common.Config, number: int, issue: dict, job: str) -> str:
@@ -606,7 +643,8 @@ def person_reason(cfg: common.Config, report: str) -> str | None:
 
 
 def finish(cfg: common.Config, number: int, worktree: pathlib.Path, outcome: harness.Outcome, start_head: str,
-           session_log: pathlib.Path, resume: bool = False, build_failing: list | None = None) -> int:
+           session_log: pathlib.Path, resume: bool = False, build_failing: list | None = None, *,
+           decision: str = "", rework_pr: int | None = None, charged: dict | None = None) -> int:
     job = f"worker-{number}"
     if build_failing:  # nothing is pushed; the run counts as idle (its count was taken at launch, never reset here)
         idle, parked_now = harness.note_run(number, False)
@@ -630,6 +668,12 @@ def finish(cfg: common.Config, number: int, worktree: pathlib.Path, outcome: har
     elif empty is not None:
         found.append(f"the worker ended on `{empty}`, which asks a person for nothing — no reason to stop: finish "
                      "the card, or name exactly what a person must decide or supply")
+    why = None if outcome.stalled else github.no_change_reason(report)
+    if decision and rework_pr and why and person is None and empty is None \
+            and found == ["the session made no new commit"]:
+        answered = answer_no_change(cfg, number, rework_pr, start_head, decision, why, report, outcome, charged or {})
+        if answered is not None:
+            return answered
     idle, parked_now = harness.note_run(number, common.wt_git(cfg, worktree, "rev-parse", "HEAD") != start_head)
     commits = dispatch_card._count(cfg.checkout, f"wt/issue-{number}")
     if idle and commits and harness.attempts(number)["push"]:
@@ -722,6 +766,48 @@ def finish(cfg: common.Config, number: int, worktree: pathlib.Path, outcome: har
     elif parked_now:
         park(cfg, number, result["number"], "idle", idle)
     return 1 if found else 0
+
+
+def answer_no_change(cfg: common.Config, number: int, pr: int, start_head: str, decision: str, why: str,
+                     report: str, outcome: harness.Outcome, charged: dict) -> int | None:
+    """A rework whose only reason was a Decision ended with `NO-CHANGE-REQUIRED: <why>` and no commit
+    (lunate-lane#104): post that on the pull request, citing the Decision, and request a re-review — the reviewer
+    bot's standing review on the head is dismissed, so the review tick reviews it again. The run's fix round and
+    idle run are handed back: it is no rework round, and the pull request was never made a draft. The feeder reads
+    the comment (`github.decision_answer`): no rework, still not enqueued until a review newer than the Decision.
+    None when the pull request moved, or the card was parked, while the run worked: the ordinary finish then."""
+    job = f"worker-{number}"
+    p = github.pull(cfg, pr)
+    if p.state != "OPEN" or p.draft or p.head != start_head:
+        common.log(job, f"NO-CHANGE-REQUIRED not posted: #{pr} is no longer open and ready at {start_head[:8]}")
+        return None
+    if harness.attempts(number)["parked"]:
+        common.log(job, f"NO-CHANGE-REQUIRED not posted: card #{number} was parked while this run worked")
+        return None
+    known = (harness.read_credential(cfg),)
+    why, _ = secret_scan.redact(why, known)
+    report, kinds = secret_scan.redact(report, known)
+    for kind in kinds:
+        common.log(job, f"the session's final message holds something shaped like a {kind} — redacted before posting")
+    open_pr.comment(pr, "\n".join([
+        f"**Worker session** on `{cfg.worker_model}` at `{start_head[:9]}`, {outcome.elapsed // 60} min.",
+        f"\n{github.NO_CHANGE} for the card's Decision newer than this head:\n\n> {decision[:600]}\n\n"
+        f"{why}\n\nNothing was pushed and the pull request stays ready. A re-review is requested: the lane reviews "
+        "this head again, and it is enqueued only once approved after the Decision.",
+        "\n" + report])[:COMMENT_LIMIT])
+    message = f"Re-review requested: the worker answered the Decision with no code change at {start_head[:8]}"
+    try:
+        dismissed = review.dismiss_standing(cfg, pr, start_head, identity.installation_token("reviewer"), message)
+    except LaneError as exc:
+        common.log(job, f"#{pr}: NO-CHANGE-REQUIRED posted, but the bot's review on {start_head[:8]} could not be "
+                        f"dismissed for a re-review — {exc}")
+        dismissed = None
+    harness.note_no_change(number, charged)
+    common.log(job, f"#{pr}: no code change required for its Decision — posted, "
+                    + ("re-review requested" + (f" (dismissed {', '.join(map(str, dismissed))})" if dismissed else "")
+                       if dismissed is not None else "re-review NOT requested")
+                    + "; not a rework round, the pull request stays ready")
+    return 0 if dismissed is not None else 1
 
 
 STOPPED_TAIL = 2000  # how much of a stopped session's last output goes to the worker log

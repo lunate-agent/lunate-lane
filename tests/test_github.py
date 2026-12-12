@@ -1025,6 +1025,15 @@ class NewerDecisionTests(unittest.TestCase):
         return {"repository": {"issue": {"createdAt": "2026-11-07T08:02:05Z", "body": body, "userContentEdits": {
             "pageInfo": {"hasNextPage": more}, "nodes": [{"editedAt": at, "diff": text} for at, text in edits]}}}}
 
+    def comments(self, *comments):
+        """The pull request's comments, as REPORT reads them: (author, createdAt, body)."""
+        return {"repository": {"pullRequest": {"comments": {"nodes": [
+            {"author": {"login": a}, "createdAt": at, "body": b} for a, at, b in comments]}}}}
+
+    def graphql(self, card, *comments):
+        """The card's edit history for CARD_EDITS, the pull request's comments for REPORT."""
+        return lambda query, **_: card if query == github.CARD_EDITS else self.comments(*comments)
+
     def card_624(self):
         head = "Card text.\n\n## Decisions\n\n"
         return self.answer(head + "\n\n".join((self.D1, self.D2, self.D3)) + "\n", [
@@ -1034,7 +1043,7 @@ class NewerDecisionTests(unittest.TestCase):
             ("2026-11-07T08:02:05Z", "Card text.")])
 
     def test_839s_head_is_older_than_624s_newest_decision(self) -> None:
-        with mock.patch.object(common, "graphql", return_value=self.card_624()):
+        with mock.patch.object(common, "graphql", side_effect=self.graphql(self.card_624())):
             times = github.decision_times(CFG, 624)
             self.assertEqual([when for _, when in times],
                              ["2026-11-14T06:40:01Z", "2026-11-14T08:14:53Z", "2026-11-14T12:22:33Z"])
@@ -1051,23 +1060,23 @@ class NewerDecisionTests(unittest.TestCase):
         on an older head, or one from before the Decision clears nothing: the Decision still reworks."""
         from scripts.github import Review
         after = "2026-11-14T13:00:00Z"
-        with mock.patch.object(common, "graphql", return_value=self.card_624()):
+        with mock.patch.object(common, "graphql", side_effect=self.graphql(self.card_624())):
             for author in ("lunate-reviewer", "wdaniel1993"):
                 p = pull(839, 624, head="h1", committed="2026-11-14T07:06:48Z",
                          reviews=[Review(author, "APPROVED", "h1", "", 1, after)])
                 self.assertEqual(github.newer_decision(CFG, p), "", author)
                 self.assertEqual(github.decision_trigger(CFG, p),
-                                 ("", f"approved at 2026-11-14T13:00:00Z by {author}, after {self.D3[:120]}"))
+                                 ("", f"approved at 2026-11-14T13:00:00Z by {author}, after {self.D3[:120]}", ""))
             for review_ in (Review("lunate-reviewer", "CHANGES_REQUESTED", "h1", "", 1, after),
                             Review("lunate-reviewer", "DISMISSED", "h1", "", 1, after),
                             Review("lunate-reviewer", "APPROVED", "h0", "", 1, after),
                             Review("lunate-reviewer", "APPROVED", "h1", "", 1, "2026-11-14T12:00:00Z")):
                 p = pull(839, 624, head="h1", committed="2026-11-14T07:06:48Z", reviews=[review_])
-                self.assertEqual(github.decision_trigger(CFG, p), (self.D3, ""), review_)
+                self.assertEqual(github.decision_trigger(CFG, p), (self.D3, "", ""), review_)
             p = pull(839, 624, head="h1", committed="2026-11-14T07:06:48Z")
-            self.assertEqual(github.decision_trigger(CFG, p), (self.D3, ""), "no approval at all: a rework")
+            self.assertEqual(github.decision_trigger(CFG, p), (self.D3, "", ""), "no approval at all: a rework")
             p = pull(839, 624, head="h1", committed="2026-11-14T13:00:00Z")
-            self.assertEqual(github.decision_trigger(CFG, p), ("", ""), "a commit after it: nothing to clear")
+            self.assertEqual(github.decision_trigger(CFG, p), ("", "", ""), "a commit after it: nothing to clear")
 
     def test_an_entry_in_no_recorded_edit_dates_from_the_cards_creation_and_too_many_edits_is_a_refusal(self) -> None:
         body = "## Decisions\n\n- 2026-11-01: from the start\n\n## Next\n\n- 2026-11-02: not a decision\n"
@@ -1076,6 +1085,79 @@ class NewerDecisionTests(unittest.TestCase):
         with mock.patch.object(common, "graphql", return_value=self.answer(body, [], more=True)):
             with self.assertRaises(GhError):
                 github.decision_times(CFG, 9)
+
+
+class DecisionSource104Tests(unittest.TestCase):
+    """lunate-lane#104, from lunate#1145 / PR #1151 (2026-12-12). The maintainer wrote the Decision into the card
+    body as a `## Decision (maintainer)` section holding one undated paragraph, at 12:23:05Z; the head 8e4c613c was
+    committed at 11:29:33Z. Routing read only dated list items under exactly `## Decisions`, so it never saw it, and
+    the reviewer brief's binding list was empty. The card body's Decisions section is the one source, in any of
+    these forms, and a worker's "no code change required" answer to it stops the reworks but not the hold."""
+
+    PARAGRAPH = ("Decision (maintainer): per ADR-0048 the overlay merges disabled; acceptance check 4 (paired SWE-bench "
+                 "measurement) moves to `## Maintainer steps` and does not block merge. Enabling by default is a "
+                 "separate card, gated on that measurement.")
+    BEFORE = ("The -p overlay carries the template's workflow and the minimal tool set\n\n## What\n\nThe overlay.\n\n"
+              "## Acceptance\n\n- four steps\n")
+    BODY = ("The -p overlay carries the template's workflow and the minimal tool set\n\n\n## Decision (maintainer)\n\n"
+            + PARAGRAPH + "\n\n## What\n\nThe overlay.\n\n## Acceptance\n\n- four steps\n")
+    HEAD = "8e4c613c14bc"
+    answer, comments, graphql = NewerDecisionTests.answer, NewerDecisionTests.comments, NewerDecisionTests.graphql
+
+    def card_1145(self):
+        return self.answer(self.BODY, [("2026-12-12T12:23:05Z", self.BODY), ("2026-12-11T03:34:34Z", self.BEFORE)])
+
+    def pull_1151(self, *reviews):
+        return pull(1151, 1145, head=self.HEAD, committed="2026-12-12T11:29:33Z", reviews=list(reviews))
+
+    def test_every_form_of_the_section_is_read_and_nothing_outside_it(self) -> None:
+        body = ("Intro.\n\n## Decisions\n\n- 2026-11-12: dated\n  continued\n* undated item\n\nA paragraph\nover two lines.\n"
+                "\n### Not an entry\n\n- **2026-11-13**: bold date\n\n## Acceptance\n\n- 2026-11-14: not a decision\n")
+        self.assertEqual(github.decision_entries(body), [
+            "- 2026-11-12: dated\n  continued", "* undated item", "A paragraph\nover two lines.",
+            "- **2026-11-13**: bold date"])
+        self.assertEqual(github.decision_entries(self.BODY), [self.PARAGRAPH])
+        self.assertEqual(github.decision_entries("## Decision\n\n- one\n"), ["- one"])
+        self.assertEqual(github.decision_entries("## Decisionsmaking\n\n- no\n## Acceptance\n- no\n"), [])
+
+    def test_1145s_paragraph_decision_is_newer_than_1151s_head_and_reworks(self) -> None:
+        with mock.patch.object(common, "graphql", side_effect=self.graphql(self.card_1145())):
+            self.assertEqual(github.decision_times(CFG, 1145), [(self.PARAGRAPH, "2026-12-12T12:23:05Z")])
+            self.assertEqual(github.decision_trigger(CFG, self.pull_1151()), (self.PARAGRAPH, "", ""))
+
+    def test_the_reviewer_brief_lists_the_same_entries_routing_reads(self) -> None:
+        from scripts import review
+        listed = review.card_decisions(self.BODY)
+        self.assertIn(self.PARAGRAPH, listed)
+        self.assertTrue(listed.startswith("The card's Decisions, verbatim — binding"))
+
+    def test_a_workers_no_change_answer_after_the_decision_stops_the_rework_but_not_the_hold(self) -> None:
+        answer = f"**Worker session** at `8e4c613c1`.\n\n{github.NO_CHANGE} for the card's Decision …"
+        with mock.patch.object(common, "graphql", side_effect=self.graphql(
+                self.card_1145(), ("lunate-worker", "2026-12-12T13:40:00Z", answer))):
+            self.assertEqual(github.decision_trigger(CFG, self.pull_1151()),
+                             (self.PARAGRAPH, "", "answered with no code change at 2026-12-12T13:40:00Z"))
+        for author, at, text, why in (
+                ("lunate-worker", "2026-12-12T12:00:00Z", answer, "posted before the Decision appeared"),
+                ("wdaniel1993", "2026-12-12T13:40:00Z", answer, "not the worker's"),
+                ("lunate-worker", "2026-12-12T13:40:00Z", "**Worker session** report", "an ordinary report")):
+            with mock.patch.object(common, "graphql", side_effect=self.graphql(self.card_1145(), (author, at, text))):
+                self.assertEqual(github.decision_trigger(CFG, self.pull_1151()), (self.PARAGRAPH, "", ""), why)
+
+    def test_an_approval_after_the_decision_wins_over_the_answer(self) -> None:
+        from scripts.github import Review
+        approved = Review("lunate-reviewer", "APPROVED", self.HEAD, "approve", 1, "2026-12-12T13:50:00Z")
+        with mock.patch.object(common, "graphql", side_effect=self.graphql(self.card_1145())):
+            decision, cleared, answered = github.decision_trigger(CFG, self.pull_1151(approved))
+        self.assertEqual((decision, answered), ("", ""))
+        self.assertTrue(cleared.startswith("approved at 2026-12-12T13:50:00Z by lunate-reviewer, after Decision"))
+
+    def test_the_no_change_line_needs_a_reason(self) -> None:
+        self.assertEqual(github.no_change_reason("done.\n\nNO-CHANGE-REQUIRED: the Decision only moves check 4"),
+                         "the Decision only moves check 4")
+        self.assertEqual(github.no_change_reason("**NO-CHANGE-REQUIRED:** it stands"), "it stands")
+        self.assertIsNone(github.no_change_reason("NO-CHANGE-REQUIRED:"))
+        self.assertIsNone(github.no_change_reason("no change required: lower case prose"))
 
 
 class MilestoneCardsTests(unittest.TestCase):
