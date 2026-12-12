@@ -68,7 +68,8 @@ specs and the code — nobody will answer them for you.
 **Statements a reviewer needs go into the changes fragment or the proposal, not the PR body.** You cannot
 edit the pull request's description, and nobody reads the card's comments for you: a callout, a triage, why a fix
 has no OpenSpec change, the Decision a change relies on — commit it in `changes/<n>.md` or the OpenSpec
-change's `proposal.md`. The reviewer checks it there and nowhere else.
+change's `proposal.md` (a release card, which has no fragment, uses the proposal). The reviewer checks it
+there and nowhere else.
 
 ## Tests: run only the named ones
 

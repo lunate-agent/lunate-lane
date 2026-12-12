@@ -303,7 +303,8 @@ def brief(cfg: common.Config, issue: dict, worktree: pathlib.Path, pr: int | Non
     if github.is_release(f"wt/issue-{number}", issue["title"]):
         fragment = ("This is a release card (its title starts with `chore(release)`): you may edit `CHANGELOG.md` — "
                     "the release collects the `changes/` fragments into it — and this pull request needs no "
-                    "`changes/<n>.md` fragment of its own.")
+                    "`changes/<n>.md` fragment of its own. Statements a reviewer needs go into the OpenSpec change's "
+                    "`proposal.md` instead, never the PR body.")
     elif fragments:
         fragment = (f"Never edit `CHANGELOG.md`. Write the change's line(s) to {fragment_name}, under the release's "
                     "own headings (look at the existing files in `changes/`), and commit it before the archive.")

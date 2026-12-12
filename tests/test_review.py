@@ -3,6 +3,7 @@
 import io
 import json
 import pathlib
+import re
 import sys
 import unittest
 from unittest import mock
@@ -370,6 +371,19 @@ class ReleaseFragmentTests(unittest.TestCase):
             with self.subTest(p=p.number):
                 text = review.fragment_check(p, True)
                 self.assertIn("may edit `CHANGELOG.md` and needs no `changes/<n>.md` fragment", text)
+                self.assertIn("anything this review needs to verify — a callout, a triage, a Decision reference — "
+                              "must be in its OpenSpec proposal", text)
+
+    def test_a_release_pull_requests_rendered_brief_checks_the_proposal_not_a_fragment(self) -> None:
+        p = pull(821, 830, title="chore(release): 0.4.0")
+        names = set(re.findall(r"\{\{(\w+)\}\}", (common.ROOT / "templates" / "review-brief.md").read_text()))
+        text = common.render("review-brief.md", **{**{k: "" for k in names}, "PR": "821", "CARD": "830",
+                                                   "FRAGMENT_CHECK": review.fragment_check(p, True)})
+        changelog = text[text.index("5. **Changelog**"):text.index("6. **Scope**")]
+        self.assertIn("must be in its OpenSpec proposal (`openspec/changes/**/proposal.md`): check it there.",
+                      changelog)
+        self.assertIn("a release pull request, which has no fragment, uses the\nproposal", text)
+        self.assertNotIn("proposal", review.fragment_check(pull(822, 9, title="Fix x"), True))
 
     def test_other_pull_requests_keep_the_rule(self) -> None:
         for p in (pull(822, 9, title="Fix x"), pull(823, None, branch="release/0.4.0/x", title="x"),

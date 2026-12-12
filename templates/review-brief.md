@@ -79,7 +79,8 @@ edit no description and read no card comment, so neither is evidence and neither
 ask the worker to update the description, reply on the card, or state something there. Anything your review
 needs to verify — a callout, a triage, why a fix has no OpenSpec change, a reference to the Decision a change
 relies on — must be in the committed change: its `changes/<n>.md` fragment or its OpenSpec proposal
-(`openspec/changes/**/proposal.md`, archived or not). Check it there. A statement missing from both is an
+(`openspec/changes/**/proposal.md`, archived or not; a release pull request, which has no fragment, uses the
+proposal). Check it there. A statement missing from both is an
 acceptance check not met (or the lifecycle finding it belongs to): name the file it goes in.
 
 **A maintainer's Decision is binding.** A dated entry under the card's "## Decisions" (and a decision issue
