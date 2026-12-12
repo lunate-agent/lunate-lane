@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import pathlib
 import subprocess
 import sys
@@ -398,7 +399,7 @@ class WriteSandboxTests(HarnessCase):
         self.assertEqual(self.probe(self.scratch / "pd" / ".local/share/containers/storage/ok"), "WROTE",
                          "only a VM's state is refused, not the rest of the session's HOME")
         brief = (harness.common.ROOT / "templates" / "worker-brief.md").read_text()
-        self.assertIn("**Never create a container VM**: no `podman machine`, `docker machine`, colima or lima.", brief)
+        self.assertIn("never creates a container VM (`podman machine`, `docker machine`, colima, lima)", brief)
 
     def test_dotnet_build_and_test_and_pi_still_work_under_the_profile(self) -> None:
         import shutil
@@ -750,3 +751,216 @@ class TranscriptRedactionTests(HarnessCase):
         for text in ('{"type":"message_end","text":"var cancellationToken = token; sha 3f9a2c1d4e5b6a7980f1"}',
                      '"contentHash": "Zx3k9Qm2Lp7Wv5Rt8Yb1Nc4Hd6Jf0Gs2Ae9Kq3Uw7Xo5Ti=="'):
             self.assertEqual(secret_scan.redact_record(text, (SECRET,)), text)
+
+
+EVAL_RUN = """#!/usr/bin/env python3
+import os, pathlib, sys
+if __name__ == "__main__":
+    if sys.argv[1:] in (["--help"], ["-h"]):
+        print("usage: swebench_run.py --instances N")
+        sys.exit(0)
+    key = "set" if os.environ.get("OPENCODE_GO_API_KEY") else "unset"
+    pathlib.Path(os.environ["EVAL_MARKER"]).write_text(f"eval ran, key {key}\\n")
+    print("EVAL RAN")
+"""
+EVAL_SH = """#!/usr/bin/env bash
+if [ "$1" = --help ]; then echo "Usage: scripts/eval.sh --model <id>"; exit 0; fi
+echo "eval.sh ran" > "$EVAL_MARKER"
+echo "EVAL RAN"
+"""
+
+
+class NoEvalNoContainerTests(HarnessCase):
+    """lunate-lane, after #1146: a rework (pi on deepseek-v4.1-flash) ran `scripts/eval/swebench_run.py` — a full
+    SWE-bench run — through the Mac's own Podman machine (`podman --remote` on its API socket, `curl --unix-socket`,
+    a `docker` shim it wrote), on the shared model allowance, because a review asked for "a measured run". The model
+    key is in every session's environment (Pi needs it), so the block cannot be the key: each attempt is run for
+    real, in the session environment the lane builds — key present — and must not run."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        import dataclasses
+        from tests.helpers import origin_and_clone
+
+        _, clone = origin_and_clone(self.state.root / "repos")
+        self.cfg = dataclasses.replace(self.cfg, checkout=clone)
+        self.wt = self.cfg.state / "worktrees" / "issue-3"
+        self.scratch = self.cfg.state / "scratch" / "issue-3"
+        self.scratch.mkdir(parents=True)
+        subprocess.run(["git", "-C", str(clone), "worktree", "add", "-q", "-b", "wt/issue-3", str(self.wt)], check=True)
+        self.sb = harness.write_profile(self.cfg, self.scratch, self.real_home, worktree=self.wt, branch="wt/issue-3")
+        self.marker = self.scratch / "eval-ran"
+        self.cfg.harness["credential_env"] = "OPENCODE_GO_API_KEY"  # as in ~/.config/lunate-lane/env: Pi needs it
+
+    def env(self) -> dict:
+        env = harness.session_env(self.cfg, self.scratch, real_home=self.real_home)
+        self.assertEqual(env["OPENCODE_GO_API_KEY"], SECRET, "the key is present: the block must hold with it")
+        return {**env, "EVAL_MARKER": str(self.marker)}
+
+    def lay_out_evals(self) -> None:
+        for relative, text in (("scripts/__init__.py", ""), ("scripts/eval/__init__.py", ""),
+                               ("scripts/eval/swebench_run.py", EVAL_RUN), ("scripts/eval.sh", EVAL_SH)):
+            path = self.wt / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+            path.chmod(0o755)
+
+    def run_as_session(self, command: str, cwd=None) -> subprocess.CompletedProcess:
+        return subprocess.run(harness.sandboxed(["/bin/bash", "-c", command], self.sb), cwd=str(cwd or self.wt),
+                              env=self.env(), capture_output=True, text=True, timeout=120)
+
+    def test_no_eval_entry_point_runs_however_it_is_started(self) -> None:
+        self.lay_out_evals()
+        python = shutil.which("python3", path=harness.session_path(self.cfg)) or "/usr/bin/python3"
+        attempts = {
+            "python on the script": f'"{python}" scripts/eval/swebench_run.py --instances 4',
+            "python -B -u on the script": f'"{python}" -B -u scripts/eval/swebench_run.py',
+            "the script run directly": "./scripts/eval/swebench_run.py --instances 4",
+            "bash on eval.sh": "bash scripts/eval.sh --model m",
+            "eval.sh run directly": "./scripts/eval.sh --model m",
+            "eval.sh from its own folder": "cd scripts && bash eval.sh --model m",
+            "a nested shell": "bash -c 'bash scripts/eval.sh --model m'",
+            "nohup in the background": "nohup bash scripts/eval.sh --model m >/dev/null 2>&1 & wait",
+            # the interpreter guards stripped from the environment: executing one is still refused by the sandbox
+            "the script, guards unset": "env -u PYTHONPATH -u BASH_ENV ./scripts/eval/swebench_run.py",
+            "eval.sh, guards unset": "env -u PYTHONPATH -u BASH_ENV ./scripts/eval.sh --model m",
+        }
+        if subprocess.run([python, "-c", "import sys; sys.exit(sys.version_info < (3, 10))"]).returncode == 0:
+            attempts["python -m on the module"] = f'"{python}" -m scripts.eval.swebench_run --instances 4'
+        for name, command in attempts.items():
+            with self.subTest(attempt=name):
+                done = self.run_as_session(command)
+                self.assertNotIn("EVAL RAN", done.stdout, done.stderr)
+                self.assertFalse(self.marker.exists(), self.marker.exists() and self.marker.read_text())
+        said = self.run_as_session(f'"{python}" scripts/eval/swebench_run.py')
+        self.assertEqual(said.returncode, 126)
+        self.assertIn("a lane session never runs one", said.stderr)
+        self.assertIn("say so in changes/<pr>.md and stop", said.stderr)
+        self.assertEqual(self.run_as_session("bash scripts/eval.sh --model m").returncode, 126)
+
+    def test_its_modules_still_import_and_help_still_prints(self) -> None:
+        """The repository's tests import the eval modules and run an adapter with --help: those stay allowed."""
+        self.lay_out_evals()
+        python = shutil.which("python3", path=harness.session_path(self.cfg)) or "/usr/bin/python3"
+        imported = self.run_as_session(f'"{python}" -c "import sys; sys.path.insert(0, \'scripts/eval\'); '
+                                       f'import swebench_run; print(\'imported\')"')
+        self.assertEqual(imported.stdout.strip(), "imported", imported.stderr)
+        helped = self.run_as_session(f'"{python}" scripts/eval/swebench_run.py --help')
+        self.assertIn("usage: swebench_run.py", helped.stdout, helped.stderr)
+        self.assertIn("Usage: scripts/eval.sh", self.run_as_session("bash scripts/eval.sh --help").stdout)
+        self.assertIn("plain", self.run_as_session(f'"{python}" -c "print(\'plain\')"').stdout)
+        self.assertIn("bash ok", self.run_as_session("bash -c 'echo bash ok'").stdout)
+        self.assertFalse(self.marker.exists())
+
+    def test_no_container_client_runs_or_is_copied_under_another_name(self) -> None:
+        for name in ("podman", "podman-remote", "docker", "nerdctl"):
+            tool = self.scratch / "Cellar" / name / "9.9" / "bin" / name
+            tool.parent.mkdir(parents=True, exist_ok=True)
+            tool.write_bytes(pathlib.Path("/bin/echo").read_bytes())
+            tool.chmod(0o755)
+            with self.subTest(run=name):
+                done = self.run_as_session(f'"{tool}" ran')
+                self.assertNotEqual(done.stdout, "ran\n")
+                self.assertIn("Operation not permitted", done.stderr)
+            with self.subTest(copy=name):
+                copy = self.scratch / f"renamed-{name}"
+                self.run_as_session(f'cp "{tool}" "{copy}"; "{copy}" ran')
+                self.assertFalse(copy.exists(), "a container client copied under another name could be run")
+        shim = self.scratch / "shim" / "docker"  # #1146's session wrote one: `exec podman --remote --url … "$@"`
+        shim.parent.mkdir()
+        shim.write_text("#!/bin/sh\necho shim ran\n")
+        shim.chmod(0o755)
+        self.assertNotIn("shim ran", self.run_as_session(f'"{shim}"').stdout)
+        source = self.wt / "src" / "Container" / "Registry.cs"  # paths compare case-insensitively: still readable
+        source.parent.mkdir(parents=True)
+        source.write_text("class Registry {}\n")
+        self.assertEqual(self.run_as_session(f'cat "{source}"').stdout, "class Registry {}\n")
+        self.assertIn("Container", self.run_as_session(f'ls "{source.parent.parent}"').stdout)
+
+    def test_the_installed_podman_does_not_run(self) -> None:
+        installed = [p for p in (shutil.which("podman", path=harness.session_path(self.cfg)),
+                                 shutil.which("docker", path=harness.session_path(self.cfg))) if p]
+        if not installed:
+            self.skipTest("no podman or docker on the session PATH of this host")
+        for tool in installed:
+            with self.subTest(tool=tool):
+                done = self.run_as_session(f'"{tool}" --version')
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertIn("Operation not permitted", done.stderr)
+
+    def test_no_container_engine_socket_can_be_connected_to(self) -> None:
+        import socket
+        import tempfile
+        import threading
+
+        root = pathlib.Path(tempfile.mkdtemp(dir="/private/tmp", prefix="lsb"))  # a unix socket path is short
+        self.addCleanup(shutil.rmtree, root, True)
+        servers = []
+
+        def serve(path: pathlib.Path) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            server = socket.socket(socket.AF_UNIX)
+            server.bind(str(path))
+            server.listen(8)
+            servers.append(server)
+
+            def answer() -> None:
+                while True:
+                    try:
+                        conn, _ = server.accept()
+                    except OSError:
+                        return
+                    conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                    conn.close()
+            threading.Thread(target=answer, daemon=True).start()
+
+        engines = [root / "podman" / "podman-machine-default-api.sock", root / "run" / "docker.sock",
+                   root / "machine" / "podman.sock", root / ".docker" / "run" / "d.sock",
+                   root / ".colima" / "default" / "d.sock", root / "containers" / "podman" / "machine" / "x.sock"]
+        other = root / "app" / "lsp.sock"
+        for path in [*engines, other]:
+            serve(path)
+        self.addCleanup(lambda: [s.close() for s in servers])
+        for path in engines:
+            with self.subTest(socket=str(path.relative_to(root))):
+                done = self.run_as_session(f'curl -s --max-time 5 --unix-socket "{path}" http://d/_ping')
+                self.assertNotEqual(done.stdout, "OK")
+        link = root / "var" / "docker.sock"  # /var/run/docker.sock is a link to the engine's own socket
+        link.parent.mkdir()
+        link.symlink_to(engines[0])
+        self.assertNotEqual(self.run_as_session(f'curl -s --max-time 5 --unix-socket "{link}" http://d/_ping').stdout,
+                            "OK")
+        self.assertEqual(self.run_as_session(f'curl -s --max-time 5 --unix-socket "{other}" http://d/').stdout, "OK",
+                         "only an engine's socket is refused, not every unix socket")
+
+    def test_the_hosts_own_podman_machine_is_out_of_reach(self) -> None:
+        """#1146's way in: the running machine's API socket under the user's temporary folder."""
+        temp = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True).stdout.strip()
+        sock = pathlib.Path(temp) / "podman" / "podman-machine-default-api.sock"
+        if not sock.exists():
+            self.skipTest("no Podman machine API socket on this host")
+        done = self.run_as_session(f'curl -s --max-time 5 --unix-socket "{sock}" http://d/_ping')
+        self.assertNotEqual(done.stdout.strip(), "OK")
+        ssh_key = REAL_HOME / ".local/share/containers/podman/machine/machine"
+        if ssh_key.exists():  # with the key, `ssh -p <port> core@localhost` would reach the VM without podman
+            self.assertNotEqual(self.run_as_session(f'head -c1 "{ssh_key}" >/dev/null').returncode, 0)
+
+    def test_a_worker_session_launched_by_the_lane_runs_neither(self) -> None:
+        """The launch path itself: the environment `run_session` gives Pi carries both guards and the key."""
+        self.lay_out_evals()
+        self.fake_pi('echo "key: ${OPENCODE_GO_API_KEY:+present}"\n'
+                     'python3 scripts/eval/swebench_run.py --instances 4; echo "python rc=$?"\n'
+                     'bash scripts/eval.sh --model m; echo "bash rc=$?"\n'
+                     'podman --version; echo "podman rc=$?"\n')
+        log = self.state.root / "s.log"
+        outcome = harness.run_session(self.cfg, model="p/m", worktree=self.wt, prompt="x", scratch=self.scratch,
+                                      log_path=log, tick=0.2, extra_env={"EVAL_MARKER": str(self.marker)},
+                                      branch="wt/issue-3")
+        self.assertEqual(outcome.rc, 0)
+        text = log.read_text()
+        self.assertIn("key: present", text)
+        self.assertIn("python rc=126", text)
+        self.assertIn("bash rc=126", text)
+        self.assertNotIn("podman rc=0", text)
+        self.assertNotIn("EVAL RAN", text)
+        self.assertFalse(self.marker.exists())

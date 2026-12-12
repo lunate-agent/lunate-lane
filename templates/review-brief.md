@@ -66,7 +66,8 @@ finish the review before you run it.
 
 **REQUEST_CHANGES only for a blocking finding**, and these are the only blocking findings:
 
-- an acceptance check not met (a test the acceptance asks for that would pass with the change reverted is one);
+- an acceptance check not met (a test the acceptance asks for that would pass with the change reverted is one;
+  a measured run still open is not — flag it with MEASUREMENT, below);
 - a behaviour or spec defect;
 - a scope violation: a change neither the card's Scope nor its Acceptance asks for, or another open card's work;
 - a required gate that is red or missing;
@@ -116,12 +117,26 @@ a request for changes.
 maintainer, after the merge, and are not checked by you: do not ask the pull request to evidence them, do not
 count them among the acceptance checks, and do not hold an approval for them.
 
+**A measured run is never a reason for REQUEST_CHANGES** (lunate-lane, after #1146: a review asked for "a
+measured run", and the worker started a full SWE-bench run on the lane host). A worker never runs an eval
+(`scripts/eval/*`, `scripts/eval.sh`) or a container — the sandbox refuses them — so never ask it for a measured
+run, its artifacts, or a run again with another binary. An acceptance check whose evidence is a measured run (a
+benchmark, an eval, a rate or a timing from running the agent or a model) that is still open is the
+maintainer's: it is **not blocking**. Judge everything else, and flag the check at the start of a line of its own:
+
+    MEASUREMENT: check <n> — <what to run, and what to record>
+
+and APPROVE when nothing else blocks: the lane merges it and the digest tells the maintainer to run it. The worker
+states such a check in `changes/<pr>.md`; if it did not, say so under **Non-blocking**. Measured results the change
+commits anyway are no evidence you need: if they are stale or wrong, say so under **Non-blocking** and keep the
+MEASUREMENT line. Never call it a maintainer step — the MEASUREMENT line is how the lane knows.
+
 **An acceptance check is never a maintainer step on the worker's say** (#1035: card #1028's benchmark comparison
 merged unmet because the report called it "a maintainer step after merge"). Only an item the card itself lists
 under "## Maintainer steps" is the maintainer's. An acceptance check the worker's report, the pull request or the
 repository's docs defer to after the merge, to a maintainer, or to a run outside this repository — and that the
 card does not list under "## Maintainer steps" — is **not met**: REQUEST_CHANGES, under **Blocking**, even when no
-pull request could evidence it. A person then decides whether the card moves it to its Maintainer steps. Never
+pull request could evidence it — except a measured run, flagged with MEASUREMENT (above). A person then decides whether the card moves it to its Maintainer steps. Never
 call such a check a maintainer step yourself: the lane reads `check <n>: maintainer step` and `<n>. … maintainer
 step …` in your body, and a check the card does not list there turns any verdict into a request for changes.
 

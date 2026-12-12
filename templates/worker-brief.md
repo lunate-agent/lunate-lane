@@ -22,10 +22,14 @@ uses and say so in your final report.
   prints nothing until it ends, and under the sandbox it outlasts the lane's 20 minutes of silence: the lane stops
   the session with nothing done (#1027, three runs in a row). Search the repository, `$NUGET_PACKAGES`, or a
   folder `dotnet nuget locals all --list` names.
-- **Never create a container VM**: no `podman machine`, `docker machine`, colima or lima. The sandbox refuses
-  them, and a VM image is gigabytes. A check that needs a container runtime cannot run here: say so in your
-  report and go on with the rest — it stays an acceptance check, not met, unless the card lists it under
-  "## Maintainer steps".
+- **Never run an eval or a container.** A worker never runs `scripts/eval/*` or `scripts/eval.sh`, and never
+  runs `podman`, `docker` or any other container client — not through a socket, a shim or a copy either — and
+  never creates a container VM (`podman machine`, `docker machine`, colima, lima). An eval starts containers and
+  spends the model allowance the lane shares; the sandbox refuses all of them. **If an acceptance check needs a
+  measured run** — a benchmark, an eval, a rate or a timing from running the agent or a model — do not produce
+  it, even when a review asks for one: write in this pull request's `changes/<pr>.md` that check <n> needs a
+  measured run and what to run, deliver the rest, and stop. The maintainer runs it after the merge. A check that
+  needs a container runtime for anything else cannot run here either: say so in your report.
 - Stay inside the issue's acceptance — the card's checks plus the specs below. An unrelated improvement is a new
   issue, not a commit here.
 - No new NuGet packages. `CultureInfo.InvariantCulture` for anything formatted. Read `AGENTS.md` first.
@@ -113,8 +117,8 @@ the work done.
 
 **An acceptance check is never a maintainer step on your say.** Only the items the card itself lists under
 "## Maintainer steps" are the maintainer's. Every acceptance check is yours to deliver in this pull request — a
-benchmark, a measurement, a comparison included (#1035 merged with card #1028's benchmark unmet because its report
-called it "a maintainer step after merge"). Never call an acceptance check a maintainer step, and never write one
+comparison included (#1035 merged with card #1028's benchmark unmet because its report called it "a maintainer
+step after merge") — except a measured run, which you state in `changes/<pr>.md` and stop (above). Never call an acceptance check a maintainer step, and never write one
 into the repository's docs as one. If one cannot be done in a pull request, say so plainly in your report — what
 it needs and from where — and deliver the rest: the reviewer sends the pull request back for it, and a person
 decides whether the card moves it to its Maintainer steps — never report NEEDS-PERSON for it (a NEEDS-PERSON
