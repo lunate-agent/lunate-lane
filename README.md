@@ -118,7 +118,16 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
      main, a red required check, a queue conflict or failure, an orphaned draft, a newer Decision (fix reworks, #58:
      a worker resolves those unaided, so they do not spend the review budget, but a branch that keeps pushing red
      commits is still stopped). A Decision rework answered with no code change counts as neither a fix nor an
-     idle run (lunate-lane#104, below). The feeder parks it instead of starting the next one. The feeder no longer starts or reworks a parked card, its
+     idle run (lunate-lane#104, below). The feeder parks it instead of starting the next one. Every cap is
+     read from one function, `harness.cap(kind)`, by the feeder, the worker and `lane.py status` alike; a round is
+     counted when it starts, so status's "at the cap: its last rework round is running" is the third of three,
+     and the next one due parks the card (#1146: its 17:10, 17:50 and 19:00 reworks were rounds 1–3, not past
+     the cap). **Same blocker 3×**: when the reviewer bot's last three verdicts, each on a different head, all
+     request changes and all mark one acceptance check not met (its numbered item `3. **Not met …`, or
+     `Acceptance check 3 not met`/`is unmet` in a finding), the card is parked at once as "same blocker 3×",
+     whatever its counts — a worker that missed a check three times will not deliver it on another round
+     (#1146's check 3, a benchmark run the worker could not make, took all three of its rounds). An approval or a
+     dismissed verdict among the three breaks the run; a re-review of one head counts once. The feeder no longer starts or reworks a parked card, its
      open pull request no longer counts toward WIP (it still holds its areas, see **limits**), the run that parked it says so once in a comment on the pull
      request (on the issue if there is none), and the digest lists it. A new commit resets the idle-run count (and
      lifts an idle park) but not the rework rounds or fix reworks. Every count is taken when the feeder launches a run, before

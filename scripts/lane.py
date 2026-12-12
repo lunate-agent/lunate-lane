@@ -121,16 +121,16 @@ def status(card: int) -> str:
     lines = [f"card #{card}"]
     live = harness.live_pid(card)
     lines.append(f"  worker: running (pid {live})" if live else "  worker: none running")
-    lines.append(f"  idle runs: {data['idle_runs']} of {harness.IDLE_RUN_LIMIT}")
-    rounds = ", ".join(f"#{pr}: {n} of {harness.REWORK_LIMIT}" for pr, n in sorted(data["reworks"].items()))
+    lines.append(f"  idle runs: {data['idle_runs']} of {harness.cap('idle')}")
+    rounds = ", ".join(f"#{pr}: {n} of {harness.cap('reworks')}" for pr, n in sorted(data["reworks"].items()))
     lines.append(f"  rework rounds: {rounds or 'none'}")
-    fixes = ", ".join(f"#{pr}: {n} of {harness.FIX_LIMIT}" for pr, n in sorted(data["fixes"].items()))
+    fixes = ", ".join(f"#{pr}: {n} of {harness.cap('fixes')}" for pr, n in sorted(data["fixes"].items()))
     lines.append(f"  fix reworks (conflict, red check, orphaned draft): {fixes or 'none'}")
     if data["parked"]:
         lines.append(f"  parked: yes — {data['reason'] or 'idle'}" + (f": {data['detail']}" if data["detail"] else ""))
     else:
-        at_cap = [(pr, "rework round") for pr, n in sorted(data["reworks"].items()) if n >= harness.REWORK_LIMIT]
-        at_cap += [(pr, "fix rework") for pr, n in sorted(data["fixes"].items()) if n >= harness.FIX_LIMIT]
+        at_cap = [(pr, words) for kind, words in (("reworks", "rework round"), ("fixes", "fix rework"))
+                  for pr, n in sorted(data[kind].items()) if harness.at_cap(kind, n)]
         if at_cap:  # the cap counts a round when it starts: the last one runs, the next one due parks instead
             lines.append(f"  parked: no — #{at_cap[0][0]} is at the cap: its last {at_cap[0][1]} "
                          + ("is running" if live else "has run")
@@ -141,9 +141,9 @@ def status(card: int) -> str:
         lines.append(f"  last run: worker died: {data['died']}")
     if data["launch"]:
         lines.append(f"  last launch: launch failing: {data['launch']} ({data['launch_failures']} of "
-                     f"{harness.LAUNCH_LIMIT} in a row; not counted as a run or a rework round)")
+                     f"{harness.cap('launch')} in a row; not counted as a run or a rework round)")
     if data["push"]:
-        lines.append(f"  last push: push failing: {data['push']} ({data['push_failures']} of {harness.PUSH_LIMIT} "
+        lines.append(f"  last push: push failing: {data['push']} ({data['push_failures']} of {harness.cap('push')} "
                      "in a row; the commits are in the worktree; not counted as an idle run)")
     return "\n".join(lines)
 

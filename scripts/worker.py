@@ -530,7 +530,7 @@ def drive(cfg: common.Config, number: int, rework_pr: int | None) -> int:
         # back to draft before the session: CI's heavy legs and the reviewer wait for the clean finish (#5)
         open_pr.return_to_draft(f"wt/issue-{number}", rework_pr)
         rounds = harness.rework_rounds(number, rework_pr)  # counted before this run started (feed, main)
-        common.log(job, f"#{rework_pr} is a draft again for rework round {rounds} of {harness.REWORK_LIMIT}, "
+        common.log(job, f"#{rework_pr} is a draft again for rework round {rounds} of {harness.cap('reworks')}, "
                         "auto-merge off")
     scratch = common.state_dir("scratch", f"issue-{number}")
     pr_file = scratch / "pr-number"
@@ -650,7 +650,7 @@ def finish(cfg: common.Config, number: int, worktree: pathlib.Path, outcome: har
         idle, parked_now = harness.note_run(number, False)
         common.log(job, f"not pushed: the build still fails after {BUILD_FIX_ROUNDS} fix round(s) — "
                         f"{len(build_failing)} error(s), first: {build_failing[0][:160]}"
-                        + (f"; idle run {idle} of {harness.IDLE_RUN_LIMIT}" if idle else ""))
+                        + (f"; idle run {idle} of {harness.cap('idle')}" if idle else ""))
         if parked_now:
             park(cfg, number, rework_pr_of(cfg, number) or number, "idle", idle)
         return 1
@@ -680,9 +680,9 @@ def finish(cfg: common.Config, number: int, worktree: pathlib.Path, outcome: har
         # an earlier run's commits never reached GitHub: this run had nothing new to add, and whether it is idle
         # is settled by the push below (a failure hands the count back: note_push_failure)
         common.log(job, f"no new commit, on {commits} commit(s) an earlier push could not deliver — idle run "
-                        f"{idle} of {harness.IDLE_RUN_LIMIT} unless the push fails again")
+                        f"{idle} of {harness.cap('idle')} unless the push fails again")
     elif idle:
-        common.log(job, f"no new commit — idle run {idle} of {harness.IDLE_RUN_LIMIT}")
+        common.log(job, f"no new commit — idle run {idle} of {harness.cap('idle')}")
     if commits == 0:
         common.log(job, "the session ended with no commits — no pull request. " + "; ".join(found))
         if person is not None:
@@ -854,6 +854,8 @@ PARK_ADVICE = {
              "check that CI starts a run that sees it as ready",
     "launch": "fix what the reason names on the lane host (another worktree holding the branch, a fetch that "
               "fails), then unpark it",
+    "blocker": "the worker keeps missing the same acceptance check: clarify or split it, move it to the card's "
+               "Maintainer steps if no pull request can deliver it, or push a fix",
     "push": "fix what the reason names on the lane host (the checkout, the push mirror, the token); the commits "
             "are in the card's worktree and the next run pushes them — then unpark it",
 }
@@ -871,7 +873,7 @@ def rework_pr_of(cfg: common.Config, card: int) -> int | None:
 
 def park(cfg: common.Config, card: int, target: int, why: str, n: int = 0, detail: str = "") -> None:
     """Say, once, on the pull request (or the issue when there is none), that the lane stops working this card."""
-    cap = {"idle": harness.IDLE_RUN_LIMIT, "fixes": harness.FIX_LIMIT}.get(why, harness.REWORK_LIMIT)
+    cap = harness.cap(why) if why in ("idle", "reworks", "fixes") else 0
     reason = PARK_WHY[why].format(n=n, cap=cap) if why in PARK_WHY else detail
     open_pr.comment(target, (
         f"**Lane: card #{card} is parked.** {reason[:1].upper() + reason[1:].rstrip('.')}. The feeder will not start "
@@ -889,9 +891,9 @@ def push_failed(cfg: common.Config, card: int, rework_pr: int | None, reason: st
     commits stay in the worktree for the next run's push; after PUSH_LIMIT in a row the card is parked as
     "push failing: <reason>"."""
     n = harness.note_push_failure(card, reason, counted_idle, parked_now)
-    common.log(job, f"PUSH FAILED ({n} in a row, cap: {harness.PUSH_LIMIT}) — the commits stay in the worktree; "
+    common.log(job, f"PUSH FAILED ({n} in a row, cap: {harness.cap('push')}) — the commits stay in the worktree; "
                     f"not counted as an idle run: push failing: {reason}")
-    if n >= harness.PUSH_LIMIT:
+    if harness.at_cap("push", n):
         first = harness.attempts(card)["push"]
         if harness.park(card, "push", first):
             common.log(job, f"parked after {n} push failures in a row — push failing: {first}")
@@ -951,8 +953,8 @@ def main() -> int:
             return 1
         if launch:
             common.log(job, f"LAUNCH FAILED before the session started ({launch} in a row, cap: "
-                            f"{harness.LAUNCH_LIMIT}) — not counted as a run or a rework round: {exc}")
-            if launch >= harness.LAUNCH_LIMIT:
+                            f"{harness.cap('launch')}) — not counted as a run or a rework round: {exc}")
+            if harness.at_cap("launch", launch):
                 park_launch(cfg, args.issue, args.rework, launch, job)
             return 1
         common.log(job, f"FAILED — {exc}")

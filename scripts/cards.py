@@ -25,6 +25,8 @@ be tested without a network.
             nothing after it (a review is next, #94) or the worker answered the Decision with no code change
             (lunate-lane#104)
     person: a request for changes whose body says NEEDS-PERSON parks the card instead of a rework
+    blocker: so does the third request for changes in a row that finds the same acceptance check not met, each on
+            a new head, whatever the rework count (#1146)
 """
 
 from __future__ import annotations
@@ -34,12 +36,13 @@ import json
 import pathlib
 
 from scripts.common import ConfigError
-from scripts.github import (Card, Pull, needs_person, ready_without_worker, review_due_after_dismissal, stuck_reason,
-                            verdict, waits_line)
+from scripts.github import (SAME_BLOCKER_ROUNDS, Card, Pull, needs_person, ready_without_worker,
+                            review_due_after_dismissal, same_blocker, stuck_reason, verdict, waits_line)
 
 ORPHANED = "orphaned draft"
 PERSON = "needs a person: "
 DECIDED = "a Decision newer than its last commit: "
+BLOCKER = f"same blocker {SAME_BLOCKER_ROUNDS}×: "
 
 
 @dataclasses.dataclass(frozen=True)
@@ -53,6 +56,12 @@ class Launch:
     def person(self) -> str | None:
         """The reviewer's NEEDS-PERSON reason: this launch parks the card instead of starting a worker."""
         return self.reason[len(PERSON):] if self.reason.startswith(PERSON) else None
+
+    @property
+    def blocker(self) -> str | None:
+        """The acceptance check the reviewer found not met in its last verdicts in a row: this launch parks the card
+        instead of starting another round, whatever the rework count."""
+        return self.reason[len(BLOCKER):] if self.reason.startswith(BLOCKER) else None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -96,12 +105,21 @@ def rework_reason(p: Pull, reviewer_app: str, required: frozenset = frozenset(),
     """Why this pull request goes back to a worker: the reviewer's request for changes on the current head (a
     push since then clears it), a stuck pull request — red, conflicting, or out of the queue (#8) — or a draft
     nobody is working on (the caller leaves out running and parked cards). A request for changes that says
-    NEEDS-PERSON is `needs a person: <reason>`: the feeder parks the card instead."""
+    NEEDS-PERSON is `needs a person: <reason>`, and one that finds the same acceptance check not met as the bot's
+    verdicts on the heads before it (`same_blocker`) is `same blocker 3×: <which>`: the feeder parks the card
+    instead, for either."""
     if verdict(p, reviewer_app) == "CHANGES_REQUESTED":  # a dismissed one, or one a person approved over, is not
         bodies = [r.body for r in p.reviews if r.author == reviewer_app and r.commit == p.head
                   and r.state == "CHANGES_REQUESTED"]
         person = needs_person(bodies[-1]) if bodies else None
-        return PERSON + person if person else "changes requested"
+        if person:
+            return PERSON + person
+        repeated = same_blocker(p, reviewer_app)
+        if repeated:  # #1146: the third verdict in a row on check 3 — another round would not deliver it either
+            checks, heads = repeated
+            return (BLOCKER + f"acceptance check{'s' if len(checks) > 1 else ''} {', '.join(map(str, checks))} "
+                    f"not met at {', '.join(h[:8] for h in heads)}")
+        return "changes requested"
     if p.state == "OPEN" and review_due_after_dismissal(p, reviewer_app):
         # its verdict was withdrawn and nothing was pushed since: a review is next, not a worker (#1089: three reworks
         # with nothing to change parked it as idle). A conflict or a red check is still a worker's; a draft is marked

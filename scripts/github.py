@@ -537,6 +537,44 @@ def verdict(p: Pull, reviewer: str) -> str | None:
     return reviewer_verdict(p, reviewer)
 
 
+# An acceptance check a review marks not met: its numbered item in the checks list (`3. **Not met — blocking.**`),
+# a finding that names it (`**Acceptance check 3 is unmet.**`, `**Check 5:** not met`), or the lane's own note (`**check 3, check 4 not met.**`).
+# A check marked met, or one only mentioned, is none.
+UNMET_ITEM = re.compile(r"^[ \t>]*(\d+)[.)][ \t]+[*_`]*[ \t]*(?:not[ \t]+met|unmet)\b", re.IGNORECASE | re.MULTILINE)
+UNMET_NAMED = re.compile(r"\b(?:acceptance[ \t]+)?check[ \t]+(\d+)[ \t*_`:]*(?:is[ \t]+)?(?:still[ \t]+)?(?:not[ \t]+met|unmet)\b",
+                         re.IGNORECASE)
+UNMET_LANE = re.compile(r"\b((?:check[ \t]+\d+(?:,[ \t]*)?)+)[ \t]+not[ \t]+met\b", re.IGNORECASE)
+
+
+def unmet_checks(body: str) -> frozenset:
+    """The acceptance checks, by number, that a review body marks not met."""
+    found = {int(n) for n in UNMET_ITEM.findall(body or "")} | {int(n) for n in UNMET_NAMED.findall(body or "")}
+    for group in UNMET_LANE.findall(body or ""):
+        found |= {int(n) for n in re.findall(r"\d+", group)}
+    return frozenset(found)
+
+
+SAME_BLOCKER_ROUNDS = 3  # verdicts in a row with one acceptance check not met: the card parks, whatever its cap
+
+
+def same_blocker(p: Pull, reviewer: str, rounds: int = SAME_BLOCKER_ROUNDS) -> tuple:
+    """The acceptance checks the reviewer bot marked not met in each of its last `rounds` verdicts, in a row, each
+    on a different head — or () when there is no such check (#1146: check 3 of #1153 blocked at 503c3abb, b57eec9e
+    and 674addf5, and the cap still let a third rework round start). The bot's latest verdict on each head counts
+    (a re-review supersedes the one before it there); an approval or a dismissed verdict among those breaks the run.
+    Returns (checks, heads) — the check numbers in order and the heads, oldest first."""
+    latest: dict[str, Review] = {}
+    for r in p.reviews:
+        if r.author == reviewer and r.state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED") and r.commit:
+            latest.pop(r.commit, None)  # re-inserted: the order is that of each head's latest verdict
+            latest[r.commit] = r
+    last = list(latest.items())[-rounds:]
+    if rounds < 1 or len(last) < rounds or any(r.state != "CHANGES_REQUESTED" for _, r in last):
+        return ()
+    shared = frozenset.intersection(*(unmet_checks(r.body) for _, r in last))
+    return (tuple(sorted(shared)), tuple(head for head, _ in last)) if shared else ()
+
+
 def review_due_after_dismissal(p: Pull, reviewer: str) -> bool:
     """The newest review on the pull request is the reviewer bot's, dismissed, at the current head, and nothing
     came after it: a maintainer withdrew the verdict (#1089: with a Decision that the requested change is not to be
