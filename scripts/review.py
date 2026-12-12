@@ -104,6 +104,21 @@ def due(cfg: common.Config) -> list[github.Pull]:
 # merge**` or `- **Check 4:** maintainer step after merge — …` (#1035, card #1028). A check marked met is not one.
 DEFERRAL = re.compile(r"^[ \t>*_`-]*(?:check[ \t]+)?(\d+)\b(?![.):]?[ \t*_`]*met\b)[.):]?[^\n]*?\bmaintainer[ -]steps?\b",
                       re.IGNORECASE | re.MULTILINE)
+# A check the reviewer flags as needing a measured run (lunate-lane, after #1146): `MEASUREMENT: check 3 — run …`, at
+# the start of a line. Never a reason for changes: the lane records it on an approval and the digest names it.
+MEASUREMENT_LINE = re.compile(r"^[ \t>*_`-]*MEASUREMENT[*_`]*[ \t]*:[*_`]*[ \t]*(\S[^\n]*)$", re.MULTILINE)
+CHECK_NUMBER = re.compile(r"\bcheck[ \t]+(\d+)\b", re.IGNORECASE)
+
+
+def measurement_flags(body: str) -> list[tuple[int | None, str]]:
+    """The review's MEASUREMENT lines: (the check's number, or None when it names none; the line's words)."""
+    flags = []
+    for what in MEASUREMENT_LINE.findall(body or ""):
+        number = CHECK_NUMBER.search(what)
+        flags.append((int(number.group(1)) if number else None, what.strip()))
+    return flags
+
+
 LIST_ITEM = re.compile(r"^[ ]{0,1}(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?(.*)")
 
 
@@ -127,11 +142,14 @@ def deferred_acceptance(review_body: str, card_body: str) -> list[int]:
     """The acceptance checks the review leaves to the maintainer although the card does not (lunate-lane, after
     #1035: card #1028's benchmark comparison merged unmet, relabelled "maintainer step after merge"). Check <n> is
     the card's n-th `## Acceptance` item; it is the maintainer's only when the card itself lists that item under
-    `## Maintainer steps`. A number past the acceptance items is one of the Maintainer steps when the card has any."""
+    `## Maintainer steps`. A number past the acceptance items is one of the Maintainer steps when the card has any.
+    A check the review flags with a MEASUREMENT line is none: a measured run is the maintainer's, whatever the card
+    says (lunate-lane, after #1146)."""
     acceptance = list_items(card_section(card_body or "", "Acceptance"))
     steps = [_plain(s) for s in list_items(card_section(card_body or "", "Maintainer steps"))]
+    measured = {n for n, _ in measurement_flags(review_body)}  # a measured run is the maintainer's (lunate-lane, #1146)
     held = []
-    for n in sorted({int(m) for m in DEFERRAL.findall(review_body or "")}):
+    for n in sorted({int(m) for m in DEFERRAL.findall(review_body or "")} - measured):
         if 1 <= n <= len(acceptance):
             item = _plain(acceptance[n - 1])
             if not any(item and step and (item in step or step in item) for step in steps):
@@ -200,6 +218,8 @@ def post(cfg: common.Config, p: github.Pull, event: str, body: str, model: str) 
         raise ReviewError(f"#{p.number}: review {review_id} reads back as authored by {author or 'nobody'!r}, "
                           f"not {cfg.reviewer_app} — check app.json; a submitted review cannot be deleted, "
                           "dismiss it by hand")
+    if event == "APPROVE":  # the approval that merges is the last one: its flags replace any an earlier one left
+        harness.note_measurements(p.number, p.card, p.head, measurement_flags(body))
     return True
 
 

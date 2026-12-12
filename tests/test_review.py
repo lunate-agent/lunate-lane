@@ -623,3 +623,82 @@ class SessionPathTests(unittest.TestCase):
         self.assertEqual(harness.session_path(cfg), harness.DEFAULT_PATH)
         with mock.patch.dict(cfg.harness, {"path": "/opt/x/bin:/usr/bin"}):
             self.assertEqual(harness.session_path(cfg), "/opt/x/bin:/usr/bin")
+
+
+# #1153's third verdict, as the reviewer would write it under the measured-run rule (lunate-lane, after #1146)
+MEASURED = """## Acceptance checks
+
+1. **Met.** The refusal carries the numbered excerpt (`src/Lunate.Coding/Tools/EditTool.cs:237-246`).
+2. **Met.** Tier 3 is attempted with the uniform-offset guard (`src/Lunate.Coding/Tools/EditTool.cs:258-266`).
+3. **Open — a measured run.** The rate's rendering is tested; the rate itself needs the next benchmark run.
+
+MEASUREMENT: check 3 — run the SWE-bench frontier arms with this head's linux-x64 binary and record the per-arm
+failed-edit rate in the change's archive.
+
+## Non-blocking
+
+- The committed `eval/swebench/runs/1153-edit-rate` trajectory used the old refusal text: stale, not evidence.
+"""
+CARD_1146 = """## Acceptance
+
+1. A stale read's refusal carries the numbered excerpt.
+2. The indent tier applies a uniformly shifted block.
+3. The failed-edit rate is measured on the next run.
+"""
+
+
+class MeasuredRun1146Tests(unittest.TestCase):
+    """A check that needs a measured run is never a reason for changes: the reviewer flags it with a MEASUREMENT
+    line and approves; the lane records it, and the digest names it once the pull request merges."""
+
+    def setUp(self) -> None:
+        self.state = TempState()
+
+    def tearDown(self) -> None:
+        self.state.close()
+
+    def verdict(self, event: str, body: str) -> tuple[str, str]:
+        path = self.state.root / "verdict.json"
+        path.write_text(json.dumps({"event": event, "body": body, "written_by": "scripts/verdict.py"}))
+        return review.read_verdict(path, CARD_1146)
+
+    def test_the_flags_are_read_with_their_check(self) -> None:
+        self.assertEqual(review.measurement_flags(MEASURED),
+                         [(3, "check 3 — run the SWE-bench frontier arms with this head's linux-x64 binary and record "
+                              "the per-arm")])
+        self.assertEqual(review.measurement_flags("- **MEASUREMENT:** the edit rate, on the next run"),
+                         [(None, "the edit rate, on the next run")])
+        self.assertEqual(review.measurement_flags("We need a MEASUREMENT: of check 2 inside a sentence"), [])
+
+    def test_an_approval_with_a_measured_run_stays_an_approval(self) -> None:
+        self.assertEqual(self.verdict("APPROVE", MEASURED)[0], "APPROVE")
+        # even worded as a maintainer step, the flagged check is not turned into a request for changes (#1035's rule)
+        worded = MEASURED + "\n3. Check 3 is a maintainer step: the benchmark runs after the merge.\n"
+        self.assertEqual(review.deferred_acceptance(worded, CARD_1146), [])
+        self.assertEqual(self.verdict("APPROVE", worded)[0], "APPROVE")
+        unflagged = "3. Check 3 is a maintainer step: the benchmark runs after the merge.\n"
+        self.assertEqual(review.deferred_acceptance(unflagged, CARD_1146), [3], "the #1035 rule still holds")
+
+    def test_an_approval_records_its_flags_and_a_later_one_without_them_clears_them(self) -> None:
+        reviewed = pull(1153, 1146, head="674addf5")
+        reply = lambda token, method, path, payload=None: {"id": 31, "user": {"login": "lunate-reviewer[bot]"}}  # noqa: E731
+        with mock.patch.object(common, "rest", side_effect=reply), \
+                mock.patch.object(identity, "installation_token", return_value="ghs_reviewer"), \
+                mock.patch.object(github, "pull", return_value=reviewed), mock.patch("sys.stdout", new=io.StringIO()):
+            self.assertTrue(review.post(self.state.cfg, reviewed, "REQUEST_CHANGES", "3. **Not met.** x", "p/m"))
+            self.assertEqual(harness.measurements(), {})
+            self.assertTrue(review.post(self.state.cfg, reviewed, "APPROVE", MEASURED, "p/m"))
+            record = harness.measurements()[1153]
+            self.assertEqual((record["card"], record["head"], [c["check"] for c in record["checks"]]),
+                             (1146, "674addf5", [3]))
+            self.assertTrue(review.post(self.state.cfg, reviewed, "APPROVE", "All met.", "p/m"))
+            self.assertEqual(harness.measurements(), {})
+
+    def test_the_briefs_say_it(self) -> None:
+        brief = (common.ROOT / "templates" / "review-brief.md").read_text()
+        self.assertIn("**A measured run is never a reason for REQUEST_CHANGES**", brief)
+        self.assertIn("never ask it for a measured\nrun", brief)
+        self.assertIn("    MEASUREMENT: check <n> — <what to run, and what to record>", brief)
+        worker = (common.ROOT / "templates" / "worker-brief.md").read_text()
+        self.assertIn("A worker never runs `scripts/eval/*` or `scripts/eval.sh`, and never\n  runs `podman`", worker)
+        self.assertIn("write in this pull request's `changes/<pr>.md` that check <n> needs a\n  measured run", worker)

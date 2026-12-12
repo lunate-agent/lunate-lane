@@ -383,3 +383,16 @@ class ModelLinesTests(unittest.TestCase):
         self.assertIn("  pi/opencode-go/deepseek-v4.1-flash: 1 session(s), 1 merge(s), send-back 0%", text)
         self.assertIn("  2 other pair(s), no merges", text)
         self.assertLess(text.index("Harnesses since yesterday:"), text.index("Harnesses and models, last 7 days:"))
+
+
+class Measurements1146Tests(unittest.TestCase):
+    def test_a_merged_check_that_needs_a_measured_run_is_listed_for_the_maintainer(self) -> None:
+        flagged = {1153: {"pr": 1153, "card": 1146, "head": "674addf5",
+                          "checks": [{"check": 3, "what": "check 3 — run the SWE-bench frontier arms"}]},
+                   1160: {"pr": 1160, "card": 1150, "head": "aa", "checks": [{"check": 2, "what": "check 2 — x"}]}}
+        merged = [{"number": 1153, "title": "Edit tool: a failed edit costs a step"}]
+        text = digest.compose(CFG, [], [], merged, REQUIRED, NOW, measurements=flagged)
+        self.assertIn("Measurements to run (1) — merged with a check that needs a measured run; no worker runs one:\n"
+                      "  #1153 (card #1146) — check 3 — run the SWE-bench frontier arms", text)
+        self.assertNotIn("#1160", text, "not merged yet: nothing to run")
+        self.assertNotIn("Measurements to run", digest.compose(CFG, [], [], merged, REQUIRED, NOW))

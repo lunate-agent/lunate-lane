@@ -291,7 +291,8 @@ def compose(cfg: common.Config, cards: list, pulls: list, merged: list, required
             codeowners: tuple = (), stats: list | None = None, stats_all: list | None = None,
             scratch: list | None = None, releasing: str = "", train: tuple | None = None,
             lane_code: dict | None = None, stats_week: list | None = None,
-            merged_week: list | None = None, launches: dict | None = None, pushes: dict | None = None) -> str:
+            merged_week: list | None = None, launches: dict | None = None, pushes: dict | None = None,
+            measurements: dict | None = None) -> str:
     running = running or {}
     parked = parked or {}
     flight = in_flight(cfg, pulls, running, frozenset(parked))
@@ -334,9 +335,24 @@ def compose(cfg: common.Config, cards: list, pulls: list, merged: list, required
     lines += [f"  card #{number} — {kept[number]}" for number in sorted(kept)]
     lines += harness_lines(stats or [], stats_all if stats_all is not None else (stats or []), merged)
     lines += model_lines(stats_week or [], stats_all or stats_week or [], merged_week or [])
+    lines += measurement_lines(merged, measurements or {})
     lines.append(f"Merged since yesterday ({len(merged)}):" if merged else "Merged since yesterday: none")
     lines += [f"  #{m['number']} {str(m.get('title') or '')[:60]}" for m in merged]
     return "\n".join(lines)
+
+
+def measurement_lines(merged: list, measurements: dict) -> list[str]:
+    """The acceptance checks merged since yesterday that the reviewer flagged as needing a measured run (lunate-lane,
+    after #1146): workers never run evals, so each is the maintainer's to run (wall_e_eval.py), once."""
+    owed = [(m["number"], c) for m in merged if m["number"] in measurements
+            for c in measurements[m["number"]].get("checks") or []]
+    if not owed:
+        return []
+    lines = [f"Measurements to run ({len(owed)}) — merged with a check that needs a measured run; no worker runs one:"]
+    for number, check in owed:
+        card = measurements[number].get("card")
+        lines.append(f"  #{number}" + (f" (card #{card})" if card else "") + f" — {_short(check['what'], 160)}")
+    return lines
 
 
 def tick() -> None:
@@ -356,7 +372,8 @@ def tick() -> None:
                       harness.session_stats(), harness.large_scratch(cfg),
                       release.status() if release.intent() else "", train_held(cfg), harness.lane_code(),
                       harness.session_stats((now - datetime.timedelta(days=7)).timestamp()),
-                      merged_week, launches=harness.launch_info(), pushes=harness.push_info())
+                      merged_week, launches=harness.launch_info(), pushes=harness.push_info(),
+                      measurements=harness.measurements())
     latest = common.state_dir("digest") / "latest.md"
     try:
         latest.write_text(message + "\n", encoding="utf-8")

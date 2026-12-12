@@ -362,7 +362,18 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
    (a `merge_group` wall time "before and after", a nightly, the lane's own briefs), is not one either: those are
    the maintainer's after the merge. Both briefs say so, and the reviewer lists such a check under
    **Non-blocking** as "maintainer step after merge" and judges the rest; the worker logs and ignores such a
-   line, a review with it is an ordinary approval or rework, never a park (a merge-first reason still waits). The worker's brief says a conflict in
+   line, a review with it is an ordinary approval or rework, never a park (a merge-first reason still waits).
+   **A measured run is the maintainer's, never a worker's** (after #1146: three reviews asked #1153 for "a
+   measured run" of check 3, and the third rework started a full SWE-bench run through the Mac's Podman on the
+   shared allowance). The worker brief says a worker never runs `scripts/eval/*`, `scripts/eval.sh`, podman or
+   docker; a check that needs a measured run (a benchmark, an eval, a rate or a timing from running the agent or a
+   model) is stated in `changes/<pr>.md` and the worker stops. The review brief says never to ask a worker for a
+   measured run: such a check, still open, is not blocking — the reviewer flags it with a
+   `MEASUREMENT: check <n> — <what to run>` line at the start of a line and approves when nothing else blocks. That
+   reverses #1035's rule for measured runs only (#1035 is why any other check deferred to a maintainer is still a
+   request for changes): a flagged check is never turned into one (`review.deferred_acceptance`). The lane keeps an
+   approval's flags (`<state>/measurements/<pr>.json`, replaced by the next approval) and the digest lists them under
+   "Measurements to run" once the pull request has merged, for the maintainer to run (`wall_e_eval.py`). The worker's brief says a conflict in
    `openspec/specs/**` is resolved by reverting the archive commit, merging `origin/main` and re-archiving, never
    by hand. The
    session writes its review as Markdown and hands it in with `scripts/verdict.py --event …` (run with the system
@@ -573,7 +584,23 @@ delivers it (cron mail, or the orchestrator's own scheduler capturing stdout). B
     files), `~/.hermes`, `~/.ssh`, `~/.config/gh` and `~/Library/Keychains`;
   - denies process-info calls on any process outside the session's own sandbox;
   - denies running — and reading, so they cannot be copied and run — `launchctl`, `crontab`, `at`/`atq`/`atrm`/
-    `batch`, `osascript` and `open`: the tools that would start or schedule work outside the sandbox.
+    `batch`, `osascript` and `open`: the tools that would start or schedule work outside the sandbox;
+  - **runs no container and no eval** (after #1146, whose rework reached the Mac's running Podman machine through
+    its API socket — `podman --remote`, `curl --unix-socket`, a `docker` shim of its own — and ran SWE-bench on the
+    shared allowance; the model key is in every session's environment, since Pi needs it, so the block is not the
+    key): a container client (`podman`, `podman-remote`, `docker`, `nerdctl`, `buildah`, `skopeo`, `lima`,
+    `container`) is not run wherever it lies, and an installed one (under `bin/` or `libexec/`) is not read, so
+    not copied; no engine socket can be connected to (`*docker*.sock`, `*podman*.sock`, anything in a `podman/`
+    folder or under `.docker/`, `.colima/`, `.lima/`, `.rd/`, `.orbstack/`); a container VM's state is neither
+    read (the machine's ssh key) nor written; and the repository's eval entry points (`scripts/eval/*`,
+    `scripts/eval.sh`) are not executed. Run through an interpreter they are refused before they start
+    (exit 126, with the reason): the session's `PYTHONPATH` carries `sandbox/python/sitecustomize.py` (a script
+    under `scripts/eval/`, or `-m` on one) and its `BASH_ENV` `sandbox/bash_env.sh` (a one-shot DEBUG trap, since
+    bash 3.2 has not set `$0` while it reads BASH_ENV). Their modules stay importable and `--help` alone runs:
+    the repository's tests do both. Tested for real with the key present (`NoEvalNoContainerTests`), each rule
+    checked by removing it. Not covered: a session that deliberately strips the interpreter guards and runs an
+    eval through `python -I` or `sh` gets no container and no engine socket, so a SWE-bench run fails at once,
+    but a pure model eval (`scripts/eval.sh` run that way) is stopped only by the brief.
 
   The lane's own git never takes a worktree's location from its pointer files: it passes `--git-dir` and
   `--work-tree` it computes, checks the admin directory's `gitdir` and `commondir` (git follows `commondir` even

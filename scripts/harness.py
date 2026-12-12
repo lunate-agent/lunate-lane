@@ -190,6 +190,9 @@ def session_env(cfg: common.Config, scratch: pathlib.Path, extra: dict | None = 
     packages = real_home / ".nuget" / "packages"
     if packages.is_dir():
         env["NUGET_PACKAGES"] = str(packages)  # a package cache, no credentials: spares a full restore per run
+    # an eval entry point run through python or bash is refused before it starts (`EVAL_ENTRY` covers direct exec)
+    env["PYTHONPATH"] = str(SESSION_GUARDS / "python")
+    env["BASH_ENV"] = str(SESSION_GUARDS / "bash_env.sh")
     env.update(extra or {})
     return env
 
@@ -233,6 +236,24 @@ BUILD_HOST_PIPE = ('(regex #"^/private/tmp/' + "-".join("[0-9a-f]" * n for n in 
 VM_TOOLS = '(regex #"/(vfkit|krunkit|gvproxy|hyperkit|limactl|colima|docker-machine|qemu-system-[^/]+)$")'
 VM_STATE = ('(regex #"/containers/podman/machine(/|$)")', '(regex #"/\\.docker/machine(/|$)")',
             '(regex #"/\\.lima(/|$)")', '(regex #"/\\.colima(/|$)")')
+# No session runs a container or an eval (lunate-lane, after #1146: a rework started a SWE-bench run through the
+# Mac's own Podman machine — `podman --remote` on its API socket, `curl --unix-socket`, a `docker` shim of its own —
+# on the shared model allowance; the model key is in every session's environment, so the block cannot be the key).
+# A container client is not run, wherever it lies (Homebrew's `podman` is `Cellar/podman/<v>/bin/podman-remote`;
+# `/usr/local/bin/docker` may link to it); an installed one (under a `bin/` or `libexec/`) is not read either, so it
+# is not copied under another name. Paths compare case-insensitively, so the read rule is kept to those folders: a
+# source directory named `Container` stays readable.
+CONTAINER_NAMES = "(podman|podman-remote|docker|nerdctl|buildah|skopeo|lima|container)"
+CONTAINER_TOOLS = f'(regex #"/{CONTAINER_NAMES}$")'
+CONTAINER_BINARIES = f'(regex #"/(bin|libexec)/{CONTAINER_NAMES}$")'
+# and no engine's socket can be connected to — the client is not the only way in (curl, a Python docker client):
+CONTAINER_SOCKETS = ('(regex #"/(docker|podman)[^/]*\\.sock$")', '(regex #"/podman/[^/]+$")',
+                     '(regex #"/containers/podman/")', '(regex #"/\\.(docker|colima|lima|rd|orbstack)/")')
+# An eval entry point in the repository (`scripts/eval/*`, `scripts/eval.sh`) is not executed directly; run through
+# an interpreter it is refused by `sandbox/python/sitecustomize.py` and `sandbox/bash_env.sh` (session_env). Its
+# modules stay readable: the repository's tests import them.
+EVAL_ENTRY = '(regex #"/scripts/eval(/[^/]+|\\.sh)$")'
+SESSION_GUARDS = common.ROOT / "sandbox"
 
 
 def sandbox_profile(cfg: common.Config, real_home: pathlib.Path | None = None, *, scratch: pathlib.Path,
@@ -243,7 +264,9 @@ def sandbox_profile(cfg: common.Config, real_home: pathlib.Path | None = None, *
         what git needs to commit there — `.git/objects`, the worktree's own `.git/worktrees/<name>`, and for a
         worker its own branch ref and that ref's log (not other refs: cleanup trusts `refs/remotes/origin`);
         the NuGet package cache the lane points sessions at; /dev/null and /dev/tty;
-        (never a container VM's state: `VM_STATE`, and the VM helpers in `VM_TOOLS` are never run)
+        (never a container VM's state, read or written: `VM_STATE`, and the VM helpers in `VM_TOOLS` are never run;
+        no container client runs, `CONTAINER_TOOLS`, no engine socket is connected to, `CONTAINER_SOCKETS`, and
+        no eval entry point is executed, `EVAL_ENTRY`)
         and in /tmp exactly three socket shapes (.NET puts them in /tmp, not TMPDIR, on macOS): MSBuild's node
         sockets, `/private/tmp/MSBuild<pid>` (denied, every build waited 5 minutes for nodes that could not connect
         — #856); `dotnet test`'s IPC pipe, `/private/tmp/<32 lowercase hex>` (denied, it crashed with
@@ -276,7 +299,11 @@ def sandbox_profile(cfg: common.Config, real_home: pathlib.Path | None = None, *
             f"(deny file-read* file-write* {deny})\n"
             f"(deny process-exec* file-read-data {' '.join(f'(literal {_sbpl(b)})' for b in NO_EXEC)})\n"
             f"(deny process-exec* file-read-data {VM_TOOLS})\n"
-            f"(deny file-write* {' '.join(VM_STATE)})\n"
+            f"(deny file-read* file-write* {' '.join(VM_STATE)})\n"
+            f"(deny process-exec* {CONTAINER_TOOLS})\n"
+            f"(deny file-read-data {CONTAINER_BINARIES})\n"
+            f"(deny network-outbound {' '.join(CONTAINER_SOCKETS)})\n"
+            f"(deny process-exec* {EVAL_ENTRY})\n"
             # deny, then allow the session's own sandbox: `(target others)` alone is not enforced on this macOS
             # (a probe still read the lane's pids); this form is, and it keeps a session's own children readable
             # (dotnet's test host watches them)
@@ -992,6 +1019,42 @@ def prune_reruns(open_prs) -> int:
                 raise StateError(f"the rerun record {path} could not be removed: {exc}") from exc
             gone += 1
     return gone
+
+
+# --- measurements: an approval that flags an acceptance check as needing a measured run (a `MEASUREMENT:` line of
+#     the review) merges without it — workers never run evals — and the maintainer runs it. <state>/measurements/
+#     <pr>.json keeps the last approval's flags for the digest, which lists them once the pull request has merged.
+
+
+def _measurement_record(pr: int) -> pathlib.Path:
+    return common.state_dir("measurements") / f"{int(pr)}.json"
+
+
+def note_measurements(pr: int, card: int | None, head: str, flags: list) -> None:
+    """Keep the flags of the approval just posted at `head` — [(check or None, what to run)] — or, with none, drop
+    any an earlier approval left: the merged head's approval is the one that counts."""
+    path = _measurement_record(pr)
+    if not flags:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            raise StateError(f"the measurement record {path} could not be removed: {exc}") from exc
+        return
+    _write_record(path, {"pr": int(pr), "card": card, "head": str(head), "at": time.time(),
+                         "checks": [{"check": n, "what": str(what)} for n, what in flags]})
+
+
+def measurements() -> dict:
+    """pr -> its record, for every pull request whose last approval flagged a measured run. An unreadable record is
+    a StateError: the digest must not drop a measurement the maintainer owes."""
+    found = {}
+    for path in _listing(common.state_dir("measurements")):
+        try:
+            data = json.loads(path.read_text())
+            found[int(data["pr"])] = data
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise StateError(f"the measurement record {path} could not be read: {exc}") from exc
+    return found
 
 
 # --- queue ejections: an infra removal from the merge queue is re-enqueued at most REQUEUE_LIMIT times per head;
