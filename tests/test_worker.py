@@ -1181,6 +1181,9 @@ class ReleaseBriefTests(unittest.TestCase):
         self.assertIn("you may edit `CHANGELOG.md`", text)
         self.assertIn("needs no `changes/<n>.md` fragment", text)
         self.assertNotIn("Never edit `CHANGELOG.md`", text)
+        self.assertIn("Statements a reviewer needs go into the OpenSpec change's `proposal.md` instead, never the "
+                      "PR body.", text)
+        self.assertIn("(a release card, which has no fragment, uses the proposal)", text)
 
     def test_any_other_card_keeps_the_fragment_rule(self) -> None:
         for title in ("Fix the loop", "chore: release notes typo", "docs(release): explain"):

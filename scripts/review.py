@@ -369,7 +369,9 @@ def run_review(cfg: common.Config, p: github.Pull) -> tuple[str, str, str]:
 
 RELEASE_CHECK = ("this is a release pull request (a `release/<version>` branch or a `chore(release)` title): it may "
                  "edit `CHANGELOG.md` and needs no `changes/<n>.md` fragment. Check that the CHANGELOG entries match "
-                 "the fragments it collects.")
+                 "the fragments it collects. It has no fragment of its own, so anything this review needs to verify — a callout, "
+                 "a triage, a Decision reference — must be in its OpenSpec proposal "
+                 "(`openspec/changes/**/proposal.md`): check it there.")
 
 
 def fragment_check(p: github.Pull, fragments: bool) -> str:
