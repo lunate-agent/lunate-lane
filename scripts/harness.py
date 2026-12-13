@@ -881,6 +881,12 @@ def reap_session(card: int, session: tuple | None, grace: float = 10.0) -> bool:
 
 def _clear_dead(path: pathlib.Path, card: int, session: tuple | None) -> None:
     reap_session(card, session)
+    try:  # a driver that vanished (killed outright, the host restarted) delivered nothing: lunate-lane#115
+        rework = json.loads(path.read_text()).get("rework_pr")
+    except (OSError, ValueError, AttributeError):
+        rework = None
+    if rework:
+        release_ejection_rework(int(rework))
     try:
         path.unlink(missing_ok=True)
     except OSError as exc:
@@ -1197,6 +1203,62 @@ def note_queue_event(line: str) -> None:
 #     The feeder keeps last tick's parked set (`<state>/parked-seen.json`) and the cards the lane itself unparked
 #     since (`<state>/unparked.json`): a park that vanished any other way was lifted by hand, and is logged.
 
+# --- ejection reworks (lunate-lane#115): a queue failure sends its pull request back to a worker once per removal of
+#     its head. <state>/ejection-reworks/<pr>.json names the head and the removal (its time) a rework was started
+#     for; it is handed back (removed) when that run delivered nothing through the lane's fault: a launch failure,
+#     a refused ref write, a failed push, a death. A new head or a new removal is a new event.
+
+def _ejection_record(pr: int) -> pathlib.Path:
+    return common.state_dir("ejection-reworks") / f"{int(pr)}.json"
+
+
+def note_ejection_rework(card: int, pr: int, head: str, removed_at: str) -> None:
+    """A rework started for this removal of this head: recorded before the worker starts."""
+    _write_record(_ejection_record(pr), {"pr": int(pr), "card": int(card), "head": str(head),
+                                         "removed_at": str(removed_at), "at": time.time()})
+
+
+def ejection_reworks() -> frozenset:
+    """(pull request, head, removal time) for every queue removal a rework was started for and not handed back."""
+    found = set()
+    for path in _listing(common.state_dir("ejection-reworks")):
+        try:
+            data = json.loads(path.read_text())
+            found.add((int(data["pr"]), str(data["head"]), str(data["removed_at"])))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise StateError(f"the ejection rework record {path} could not be read: {exc}") from exc
+    return frozenset(found)
+
+
+def release_ejection_rework(pr: int) -> bool:
+    """Hand back this pull request's ejection rework: its run delivered nothing through the lane's fault, so the
+    next tick reworks the same removal again. Whether there was one."""
+    path = _ejection_record(pr)
+    try:
+        existed = path.exists()
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        raise StateError(f"the ejection rework record {path} could not be removed: {exc}") from exc
+    return existed
+
+
+def prune_ejection_reworks(open_prs) -> int:
+    """Remove the ejection rework records of pull requests that are no longer open. Returns how many went."""
+    keep, gone = {int(n) for n in open_prs}, 0
+    for path in _listing(common.state_dir("ejection-reworks")):
+        try:
+            pr = int(json.loads(path.read_text())["pr"])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise StateError(f"the ejection rework record {path} could not be read: {exc}") from exc
+        if pr not in keep:
+            try:
+                path.unlink()
+            except OSError as exc:
+                raise StateError(f"the ejection rework record {path} could not be removed: {exc}") from exc
+            gone += 1
+    return gone
+
+
 IDLE_RUN_LIMIT = 3
 REWORK_LIMIT = 3
 FIX_LIMIT = 6
@@ -1397,6 +1459,7 @@ def note_launch_failure(card: int, reason: str) -> int:
     _refund(data, charged)
     if charged["kind"] and charged["pr"]:
         data["no_ask"] = charged["no_ask"]
+        release_ejection_rework(charged["pr"])  # its run never started (lunate-lane#115)
     first = next((line.strip() for line in str(reason).splitlines() if line.strip()), "no reason given")
     data["charged"], data["launch"] = {}, first[:DIED_LIMIT]
     data["launch_failures"] += 1
@@ -1416,6 +1479,7 @@ def note_ref_refused(card: int, charged: dict, reason: str, before: int = 0) -> 
     _refund(data, charged)
     if charged.get("kind") and charged.get("pr"):
         data["no_ask"] = charged["no_ask"]
+        release_ejection_rework(charged["pr"])  # the sandbox, not the worker, stopped it (lunate-lane#115)
     first = next((line.strip() for line in str(reason).splitlines() if line.strip()), REF_REFUSED)
     data["charged"], data["launch"], data["died"] = {}, first[:DIED_LIMIT], ""
     data["launch_failures"] = max(int(before), data["launch_failures"]) + 1

@@ -902,6 +902,8 @@ def push_failed(cfg: common.Config, card: int, rework_pr: int | None, reason: st
     commits stay in the worktree for the next run's push; after PUSH_LIMIT in a row the card is parked as
     "push failing: <reason>"."""
     n = harness.note_push_failure(card, reason, counted_idle, parked_now)
+    if rework_pr and harness.release_ejection_rework(rework_pr):  # nothing reached GitHub (lunate-lane#115)
+        common.log(job, f"#{rework_pr}'s queue failure is handed back: the next tick reworks it again")
     common.log(job, f"PUSH FAILED ({n} in a row, cap: {harness.cap('push')}) — the commits stay in the worktree; "
                     f"not counted as an idle run: push failing: {reason}")
     if harness.at_cap("push", n):
@@ -968,6 +970,10 @@ def main() -> int:
             harness.record_worker(args.issue, pid, cards.areas_of(labels, cfg.area_prefix), args.rework)
         try:
             return drive(cfg, args.issue, args.rework)
+        except SystemExit:  # stopped by a signal (exit_on_signals): it delivered nothing either (#115); a head it
+            if args.rework:  # pushed already makes the old removal history, so handing it back is harmless
+                harness.release_ejection_rework(args.rework)
+            raise
         finally:
             harness.clear_worker(args.issue, pid)
     except LaneError as exc:
@@ -988,6 +994,8 @@ def main() -> int:
         common.log(job, f"FAILED — {exc}")
         try:
             harness.note_death(args.issue, str(exc))
+            if args.rework:  # a run that died delivered nothing: its queue failure is reworked again (#115)
+                harness.release_ejection_rework(args.rework)
         except LaneError as also:
             common.log(job, f"FAILED — its death could not be recorded: {also}")
         return 1

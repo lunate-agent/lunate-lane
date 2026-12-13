@@ -60,9 +60,10 @@ def decide_all(cfg: common.Config) -> tuple[list[cards.Launch], list[str], list[
                     for p in worker_pulls]
     pins = cards.load_pins(cfg.pins)
     required = github.required_checks(cfg)
-    reran, parked = harness.reran(), harness.parked_cards()
+    reran, parked, reworked = harness.reran(), harness.parked_cards(), harness.ejection_reworks()
     launches, notes = cards.plan(cards=milestone, open_pulls=pulls, worker_pulls=worker_pulls, running=running,
-                                 rules=rules(cfg), pins=pins, parked=parked, required=required, reran=reran)
+                                 rules=rules(cfg), pins=pins, parked=parked, required=required, reran=reran,
+                                 reworked=reworked)
     notes = notes + [f"#{number}: its Decision needs no rework — {cleared}"
                      for number, (_, cleared, _) in sorted(triggers.items()) if cleared]
     notes = notes + [f"#{number}: its Decision was {answered} — no rework; it waits on a review newer than the "
@@ -85,7 +86,7 @@ def decide_all(cfg: common.Config) -> tuple[list[cards.Launch], list[str], list[
     # head left a draft is enqueued once ready: both are marked ready, never sent to a worker
     to_ready = [p for p in worker_pulls if p.card not in running and p.card not in parked
                 and github.ready_without_worker(p, cfg.reviewer_app)
-                and cards.rework_reason(p, cfg.reviewer_app, required, reran) is None]
+                and cards.rework_reason(p, cfg.reviewer_app, required, reran, reworked) is None]
     # a fragment that lands while a release pull request is open ships in neither changelog (lunate#1003 after #1006):
     # it waits for the release to merge. Read only when one would be enqueued, so a quiet tick costs nothing.
     # Auto-merge would land one past this hold the moment the reviewer approves (lunate#1014, armed by its worker
@@ -367,7 +368,15 @@ def tick(dry_run: bool = False) -> None:
             # counted before anything that can fail; a launch that fails before its session starts is handed it back
             # (harness.note_launch_failure, #1061): an infra failure is no rework round, and the digest names it
             harness.note_rework(launch.card, launch.rework_pr, review)
-        pid = start(cfg, launch)
+        if launch.ejection:  # this removal of this head is reworked once (lunate-lane#115); handed back if the run
+            # delivers nothing through the lane's fault — a launch failure, a refused ref write, a push, a death
+            harness.note_ejection_rework(launch.card, launch.rework_pr, *launch.ejection)
+        try:
+            pid = start(cfg, launch)
+        except LaneError:
+            if launch.ejection:
+                harness.release_ejection_rework(launch.rework_pr)
+            raise
         common.log(JOB, f"started {what} (pid {pid})")
         if launch.rework_pr and (launch.reason == github.QUEUE_CONFLICT or launch.reason.startswith(github.QUEUE_FAILURE)):
             harness.note_queue_event(f"rework #{launch.rework_pr} ({launch.reason})")
