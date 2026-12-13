@@ -835,7 +835,7 @@ class NoEvalNoContainerTests(HarnessCase):
         said = self.run_as_session(f'"{python}" scripts/eval/swebench_run.py')
         self.assertEqual(said.returncode, 126)
         self.assertIn("a lane session never runs one", said.stderr)
-        self.assertIn("say so in changes/<pr>.md and stop", said.stderr)
+        self.assertIn("say so in your report and stop", said.stderr)
         self.assertEqual(self.run_as_session("bash scripts/eval.sh --model m").returncode, 126)
 
     def test_its_modules_still_import_and_help_still_prints(self) -> None:

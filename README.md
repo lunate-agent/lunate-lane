@@ -350,11 +350,19 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
    reviewer compares the spec delta with main's spec and with theirs, and checks the worker's **Intent
    decisions** (the grill-me questions it answered itself). It requests changes **only for a blocking finding**: an
    acceptance check not met, a behaviour or spec defect, a red or missing required gate, a missing changelog
-   fragment or archive, an OpenSpec lifecycle violation, a scope violation (a change outside the card's
+   fragment or archive, a fragment bullet that is not a release note (lunate-lane#108: one that addresses the
+   reviewer, describes the process — triage, rework, review responses, CI history — or claims an acceptance
+   check's status), an OpenSpec lifecycle violation, a scope violation (a change outside the card's
    `area/*`, which the brief names; a small cleanup in the card's own area is not one — and overlap with another
    open pull request never is: a merge conflict is a rework already), and a test the acceptance asks for that would pass with the change reverted (any
    other such test is non-blocking). Everything else — wording, style, the pull request's
-   description, suggestions — goes under **Non-blocking** in an approval. Test evidence is CI's: the reviewer
+   description, suggestions — goes under **Non-blocking** in an approval.
+   **A fragment is release notes** (lunate-lane#108: 0.10.0 assembled 564 lines, much of it triage and rework
+   history). `changes/<pr>.md` ships word for word: each bullet says what changed for someone using Lunate, in
+   1–3 sentences, under Added/Changed/Fixed. Everything the reviewer needs — a triage, how each finding was
+   answered, each acceptance check's status, why there is no OpenSpec change, a Decision reference — goes in the
+   worker's session report, which the lane posts on the pull request in place of a description the worker
+   cannot edit, or in the OpenSpec proposal. Test evidence is CI's: the reviewer
    never asks the worker which tests it ran. A **`NEEDS-PERSON:`** line counts only at the start of a line, in a
    review or a worker's report; a mention inside a sentence is not one, nor is a line that denies the
    need (`NEEDS-PERSON: none.`, `no`, `n/a`, `not required`). One whose first sentence is about the
@@ -367,7 +375,7 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
    measured run" of check 3, and the third rework started a full SWE-bench run through the Mac's Podman on the
    shared allowance). The worker brief says a worker never runs `scripts/eval/*`, `scripts/eval.sh`, podman or
    docker; a check that needs a measured run (a benchmark, an eval, a rate or a timing from running the agent or a
-   model) is stated in `changes/<pr>.md` and the worker stops. The review brief says never to ask a worker for a
+   model) is stated in the worker's report and the worker stops. The review brief says never to ask a worker for a
    measured run: such a check, still open, is not blocking — the reviewer flags it with a
    `MEASUREMENT: check <n> — <what to run>` line at the start of a line and approves when nothing else blocks. That
    reverses #1035's rule for measured runs only (#1035 is why any other check deferred to a maintainer is still a
@@ -488,7 +496,9 @@ fails with it, and the digest's first line says it.
 2. **pr**: `release/<version>`, `chore(release): <version>`, by `lunate-worker`. `changelog-assemble --release
    <version>` and `--check` run in the session sandbox on a fresh worktree. The result may change only
    `CHANGELOG.md` and `Directory.Build.props` and delete fragments. The pull request is ready, not armed, and its
-   body carries the changelog as it ships and the pre-release checks as tick boxes. It is cut only once no pull
+   body carries the changelog as it ships and the pre-release checks as tick boxes. Above them it warns, and
+   the tick logs, about any fragment the cut assembled that is over 15 non-blank lines and an assembled section
+   over 150 (`release.size_warnings`, lunate-lane#108): a warning for the maintainer, never a block. It is cut only once no pull
    request in the merge queue adds a changelog fragment (`changes/<its number>.md`). **The fragment hold**: from
    the release's start until its pull request merges, the feeder enqueues no pull request that adds one, and says
    so in its log. Auto-merge would bypass that, so during the hold a worker leaves a pull request that adds a

@@ -19,7 +19,7 @@ The worktree at {{WORKTREE}} is checked out at that head. The diff against `orig
    suite) only when you need it to establish a behaviour.
 4. **OpenSpec lifecycle**: a change folder under `openspec/changes/` that the PR adds must be archived in its
    **last** commit; nothing under `openspec/specs/` may be hand-edited. A behaviour fix with no OpenSpec change
-   must say why and name the requirement it restores, in its `changes/<n>.md` fragment.
+   must say why and name the requirement it restores, in the worker's report or its OpenSpec proposal.
    **Compare the delta** with main's spec (`git show origin/{{BASE}}:openspec/specs/<capability>/spec.md`) and
    with the other open pull requests below that change the same capabilities: a requirement this PR changes or
    removes must be one the issue asks to change, and must not contradict another open PR's delta without saying
@@ -72,17 +72,20 @@ finish the review before you run it.
 - a scope violation: a change neither the card's Scope nor its Acceptance asks for, or another open card's work;
 - a required gate that is red or missing;
 - a missing changelog fragment, or a missing or misplaced archive;
+- a fragment bullet that is not a release note: one that addresses the reviewer, describes the process
+  (triage, rework, a response to a review, CI history) or claims an acceptance check's status (Changelog,
+  above);
 - an OpenSpec lifecycle violation (a hand-edited spec, an archive that is not last, a delta that contradicts
   main's spec or another open PR unannounced, a spec conflict resolved by hand).
 
-**Check the committed change, never the pull request's description or the card's comments.** The worker can
-edit no description and read no card comment, so neither is evidence and neither is a fix: never
-ask the worker to update the description, reply on the card, or state something there. Anything your review
-needs to verify — a callout, a triage, why a fix has no OpenSpec change, a reference to the Decision a change
-relies on — must be in the committed change: its `changes/<n>.md` fragment or its OpenSpec proposal
-(`openspec/changes/**/proposal.md`, archived or not; a release pull request, which has no fragment, uses the
-proposal). Check it there. A statement missing from both is an
-acceptance check not met (or the lifecycle finding it belongs to): name the file it goes in.
+**Check the committed change and the worker's report, never the pull request's description or the card's
+comments.** The worker can edit no description and read no card comment, so neither is evidence and neither is a
+fix: never ask the worker to update the description, reply on the card, or state something there. Anything your
+review needs to verify — a callout, a triage, why a fix has no OpenSpec change, a reference to the Decision a
+change relies on — must be in the worker's report (above; the lane posts it on the pull request and it stands in
+for the description) or its OpenSpec proposal (`openspec/changes/**/proposal.md`, archived or not). Check it there,
+never in the `changes/<n>.md` fragment: the fragment ships as release notes and holds none of it. A statement
+missing from both is an acceptance check not met (or the lifecycle finding it belongs to): say where it goes.
 
 **A maintainer's Decision is binding.** An entry of the card's Decisions section (`## Decision` or
 `## Decisions`, listed below; and a decision issue quoted below) settles that question:
@@ -127,7 +130,7 @@ maintainer's: it is **not blocking**. Judge everything else, and flag the check 
     MEASUREMENT: check <n> — <what to run, and what to record>
 
 and APPROVE when nothing else blocks: the lane merges it and the digest tells the maintainer to run it. The worker
-states such a check in `changes/<pr>.md`; if it did not, say so under **Non-blocking**. Measured results the change
+states such a check in its report; if it did not, say so under **Non-blocking**. Measured results the change
 commits anyway are no evidence you need: if they are stale or wrong, say so under **Non-blocking** and keep the
 MEASUREMENT line. Never call it a maintainer step — the MEASUREMENT line is how the lane knows.
 

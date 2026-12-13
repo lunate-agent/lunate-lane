@@ -16,7 +16,7 @@ import sys
 
 REASON = ("lane: {target} is an eval entry point, and a lane session never runs one (scripts/eval/*, "
           "scripts/eval.sh): an eval starts containers and spends the shared model allowance. If an acceptance "
-          "check needs a measured run, say so in changes/<pr>.md and stop — the maintainer runs it.\n")
+          "check needs a measured run, say so in your report and stop — the maintainer runs it.\n")
 
 
 def _is_eval(path):

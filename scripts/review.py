@@ -385,12 +385,21 @@ RELEASE_CHECK = ("this is a release pull request (a `release/<version>` branch o
                  "(`openspec/changes/**/proposal.md`): check it there.")
 
 
+# lunate-lane#108: the 0.10.0 changelog assembled 564 lines, much of it triage and rework history for the reviewer
+RELEASE_NOTES = ("The fragment ships word for word as release notes: every bullet says what changed for someone using "
+                 "Lunate, in 1–3 sentences, under `Added`, `Changed` or `Fixed`. A bullet that addresses the "
+                 "reviewer, describes the process (a triage, the rework, a response to a review, CI history) or "
+                 "claims an acceptance check's status (met, not met, a measurement still open) is **blocking**: "
+                 "quote it, and say it belongs in the worker's report. A long fragment is fine only when every line "
+                 "of it is a user-facing change.")
+
+
 def fragment_check(p: github.Pull, fragments: bool) -> str:
     """The changelog rule for the review brief: a release pull request is the one that may edit CHANGELOG.md."""
     if github.is_release(p.branch, p.title):
         return RELEASE_CHECK
     if fragments:
-        return "never edit `CHANGELOG.md`; the PR must add `changes/" + str(p.number) + ".md`."
+        return ("never edit `CHANGELOG.md`; the PR must add `changes/" + str(p.number) + ".md`. " + RELEASE_NOTES)
     return "the `changes/` convention is not on main yet; `CHANGELOG.md` must not be edited."
 
 

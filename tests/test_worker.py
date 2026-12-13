@@ -384,16 +384,27 @@ class BriefTests(unittest.TestCase):
         self.assertLess(text.index("Decision: the lane"), text.index(ISSUE["body"]))
         self.assertNotIn("Decisions this card waited on", worker.brief(self.cfg, ISSUE, pathlib.Path("/w"), None, "", True))
 
-    def test_the_brief_puts_what_a_reviewer_needs_in_the_fragment_or_proposal_not_the_pr_body(self) -> None:
+    def test_108_the_fragment_is_release_notes_and_what_a_reviewer_needs_goes_in_the_report(self) -> None:
+        """lunate#1167: the 0.10.0 changelog carried triage, rework history and acceptance status, because the brief
+        sent every statement a reviewer needs into `changes/<n>.md`."""
         for pr in (None, 812):
             text = worker.brief(self.cfg, ISSUE, pathlib.Path("/w"), pr, "", True)
             changelog = text[text.index("## The changelog"):text.index("## Tests: run only the named ones")]
-            self.assertIn("**Statements a reviewer needs go into the changes fragment or the proposal, not the PR "
-                          "body.**", changelog)
-            self.assertIn("commit it in `changes/<n>.md` or the OpenSpec\nchange's `proposal.md`", changelog)
-            self.assertIn("it needs no OpenSpec change: say why in\nyour final report and in the changes fragment.",
-                          text)
-            self.assertLess(text.index("not the PR body"), text.index(ISSUE["body"]))
+            self.assertIn("**The fragment is release notes, nothing else.**", changelog)
+            self.assertIn("in 1–3 sentences, under `### Added`, `### Changed` or `### Fixed`", changelog)
+            for banned in ("triage", "the rework history", "a response to a review", "an acceptance check's status",
+                           "why there is no OpenSpec change", "a Decision reference", "CI history",
+                           "anything addressed to the\nreviewer"):
+                self.assertIn(banned, changelog[:changelog.index("**Statements a reviewer needs")])
+            self.assertIn("**Statements a reviewer needs go into your report, not the fragment.**", changelog)
+            self.assertIn("your final report (below) stands in for it", changelog)
+            self.assertIn("a\nrework's report states all of it again", changelog)
+            self.assertNotIn("commit it in `changes/<n>.md`", text)
+            self.assertIn("it needs no OpenSpec change: say why in\nyour final report.", text)
+            self.assertIn("say in your report that check <n> needs a measured run", text)
+            self.assertIn("except a measured run, which you state in your report and stop", text)
+            self.assertNotIn("in this pull request's `changes/<pr>.md`", text)
+            self.assertLess(text.index("not the fragment."), text.index(ISSUE["body"]))
 
     def test_the_brief_carries_the_spec_conflict_rule_and_asks_for_intent_decisions(self) -> None:
         text = worker.brief(self.cfg, ISSUE, pathlib.Path("/w"), None, "", True)
@@ -1276,13 +1287,13 @@ class ReleaseBriefTests(unittest.TestCase):
         self.assertNotIn("Never edit `CHANGELOG.md`", text)
         self.assertIn("Statements a reviewer needs go into the OpenSpec change's `proposal.md` instead, never the "
                       "PR body.", text)
-        self.assertIn("(a release card, which has no fragment, uses the proposal)", text)
+        self.assertIn("(a\nrelease card, which has no fragment, uses the proposal)", text)
 
     def test_any_other_card_keeps_the_fragment_rule(self) -> None:
         for title in ("Fix the loop", "chore: release notes typo", "docs(release): explain"):
             with self.subTest(title=title):
                 text = worker.brief(self.cfg, {**ISSUE, "title": title}, pathlib.Path("/w"), 820, "", True)
-                self.assertIn("Never edit `CHANGELOG.md`. Write the change's line(s) to `changes/820.md`", text)
+                self.assertIn("Never edit `CHANGELOG.md`. Write the change's release note to `changes/820.md`", text)
 
 
 class DeathRecordTests(RepoCase):

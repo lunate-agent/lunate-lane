@@ -382,7 +382,6 @@ class ReleaseFragmentTests(unittest.TestCase):
         changelog = text[text.index("5. **Changelog**"):text.index("6. **Scope**")]
         self.assertIn("must be in its OpenSpec proposal (`openspec/changes/**/proposal.md`): check it there.",
                       changelog)
-        self.assertIn("a release pull request, which has no fragment, uses the\nproposal", text)
         self.assertNotIn("proposal", review.fragment_check(pull(822, 9, title="Fix x"), True))
 
     def test_other_pull_requests_keep_the_rule(self) -> None:
@@ -390,8 +389,38 @@ class ReleaseFragmentTests(unittest.TestCase):
                   pull(824, None, branch="feature/release", title="chore: release prep")):
             with self.subTest(p=p.number):
                 self.assertEqual(review.fragment_check(p, True),
-                                 f"never edit `CHANGELOG.md`; the PR must add `changes/{p.number}.md`.")
+                                 f"never edit `CHANGELOG.md`; the PR must add `changes/{p.number}.md`. "
+                                 + review.RELEASE_NOTES)
         self.assertIn("not on main yet", review.fragment_check(pull(825, 9), False))
+
+
+class ReleaseNotes108Tests(unittest.TestCase):
+    """lunate-lane#108: a fragment ships as release notes, so narration in it is a blocking finding."""
+
+    def render(self, p) -> str:
+        names = set(re.findall(r"\{\{(\w+)\}\}", (common.ROOT / "templates" / "review-brief.md").read_text()))
+        return common.render("review-brief.md", **{**{k: "" for k in names}, "PR": str(p.number), "CARD": "9",
+                                                   "FRAGMENT_CHECK": review.fragment_check(p, True)})
+
+    def test_narration_in_a_fragment_is_blocking_in_the_changelog_check_and_the_blocking_list(self) -> None:
+        text = self.render(pull(1160, 9, title="Fix x"))
+        changelog = text[text.index("5. **Changelog**"):text.index("6. **Scope**")]
+        self.assertIn("must add `changes/1160.md`", changelog)
+        self.assertIn("every bullet says what changed for someone using Lunate, in 1–3 sentences", changelog)
+        for shape in ("addresses the reviewer", "describes the process (a triage, the rework, a response to a "
+                      "review, CI history)", "claims an acceptance check's status"):
+            self.assertIn(shape, changelog)
+        self.assertIn("is **blocking**", changelog)
+        blocking = text[text.index("**REQUEST_CHANGES only for a blocking finding**"):
+                        text.index("**Check the committed change")]
+        self.assertIn("- a fragment bullet that is not a release note: one that addresses the reviewer, describes the "
+                      "process\n  (triage, rework, a response to a review, CI history) or claims an acceptance "
+                      "check's status", blocking)
+
+    def test_a_release_pull_request_is_not_held_to_a_fragment_it_does_not_have(self) -> None:
+        self.assertNotIn(review.RELEASE_NOTES, review.fragment_check(pull(1167, None, title="chore(release): 0.10.0"),
+                                                                     True))
+        self.assertNotIn(review.RELEASE_NOTES, review.fragment_check(pull(1161, 9), False))
 
 
 class PersonOutranksSkipTests(unittest.TestCase):
@@ -515,13 +544,14 @@ class CardDecisionsTests(unittest.TestCase):
         text = self.render(self.BODY_809)
         verdict = text[text.index("## Your verdict"):text.index("## The issue (#809)")]
         rule = verdict[verdict.index("**Check the committed change"):verdict.index("**A maintainer's Decision")]
-        self.assertIn("never the pull request's description or the card's comments.**", rule)
-        self.assertIn("never\nask the worker to update the description, reply on the card", rule)
+        self.assertIn("never the pull request's description or the card's\ncomments.**", rule)
+        self.assertIn("never ask the worker to update the description, reply on the card", rule)
         self.assertIn("a callout, a triage, why a fix has no OpenSpec change, a reference to the Decision", rule)
-        self.assertIn("its `changes/<n>.md` fragment or its OpenSpec proposal", rule)
-        self.assertIn("A statement missing from both is an\nacceptance check not met", rule)
+        self.assertIn("must be in the worker's report (above;", rule)
+        self.assertIn("never in the `changes/<n>.md` fragment: the fragment ships as release notes", rule)
+        self.assertIn("A statement\nmissing from both is an acceptance check not met", rule)
         checks = text[text.index("## What to check"):text.index("## Scope")]
-        self.assertIn("name the requirement it restores, in its `changes/<n>.md` fragment.", checks)
+        self.assertIn("name the requirement it restores, in the worker's report or its OpenSpec proposal.", checks)
         self.assertIn("the pull request's title or description", verdict[verdict.index("**Everything else"):],
                       "the description itself stays non-blocking")
 
@@ -701,4 +731,5 @@ class MeasuredRun1146Tests(unittest.TestCase):
         self.assertIn("    MEASUREMENT: check <n> — <what to run, and what to record>", brief)
         worker = (common.ROOT / "templates" / "worker-brief.md").read_text()
         self.assertIn("A worker never runs `scripts/eval/*` or `scripts/eval.sh`, and never\n  runs `podman`", worker)
-        self.assertIn("write in this pull request's `changes/<pr>.md` that check <n> needs a\n  measured run", worker)
+        self.assertIn("say in your report that check <n> needs a measured run", worker)
+        self.assertIn("The worker\nstates such a check in its report;", brief)

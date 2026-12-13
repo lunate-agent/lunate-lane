@@ -14,7 +14,7 @@ __lane_eval_check() {
       if [ "$#" -eq 1 ] && { [ "$1" = --help ] || [ "$1" = -h ]; }; then
         return 0
       fi
-      printf '%s\n' "lane: $0 is an eval entry point, and a lane session never runs one (scripts/eval/*, scripts/eval.sh): an eval starts containers and spends the shared model allowance. If an acceptance check needs a measured run, say so in changes/<pr>.md and stop — the maintainer runs it." >&2
+      printf '%s\n' "lane: $0 is an eval entry point, and a lane session never runs one (scripts/eval/*, scripts/eval.sh): an eval starts containers and spends the shared model allowance. If an acceptance check needs a measured run, say so in your report and stop — the maintainer runs it." >&2
       exit 126
       ;;
   esac

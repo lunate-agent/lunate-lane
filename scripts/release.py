@@ -570,14 +570,52 @@ def step_preflight(cfg: common.Config, v: Version, data: dict) -> str | None:
     return None
 
 
-def release_body(v: Version, changelog: str) -> str:
+# lunate-lane#108: 0.10.0 assembled a 564-line section, most of it review narration that fragments carried. A warning,
+# never a block: the maintainer reads it on the release pull request before approving.
+FRAGMENT_WARN_LINES = 15
+SECTION_WARN_LINES = 150
+
+
+def _lines(text: str) -> int:
+    """The non-blank lines of `text`: what a reader of the changelog wades through."""
+    return sum(1 for line in text.splitlines() if line.strip())
+
+
+def size_warnings(fragments: dict[str, str], section: str) -> list[str]:
+    """A line for each fragment over FRAGMENT_WARN_LINES and for an assembled section over SECTION_WARN_LINES."""
+    out = [f"`{path}` is {n} lines (over {FRAGMENT_WARN_LINES}) — a release note says what changed for someone using "
+           "Lunate in a few sentences; review triage and rework history do not belong in it"
+           for path, text in sorted(fragments.items(), key=lambda kv: _fragment_number(kv[0]))
+           if (n := _lines(text)) > FRAGMENT_WARN_LINES]
+    if (n := _lines(section)) > SECTION_WARN_LINES:
+        out.append(f"the assembled section is {n} lines (over {SECTION_WARN_LINES})")
+    return out
+
+
+def _fragment_number(path: str) -> int:
+    digits = re.sub(r"\D", "", path)
+    return int(digits) if digits else 0
+
+
+def cut_fragments(cfg: common.Config, branch: str) -> dict[str, str]:
+    """{path: text} for the fragments the release on `branch` assembled: those on its commit's parent, the base
+    it was cut from (the release commit itself deletes them)."""
+    ref = f"{branch}^"
+    return {path: common.git(cfg.checkout, "show", f"{ref}:{path}") for path in sorted(_fragments(cfg, ref))}
+
+
+def release_body(v: Version, changelog: str, warnings: list[str] | None = None) -> str:
     section = _section(changelog, v.text)
+    sizes = ""
+    if warnings:
+        sizes = ("**Changelog size — read it before approving** (lunate-lane#108):\n\n"
+                 + "".join(f"- {w}\n" for w in warnings) + "\n")
     return (f"The {v.text} release pull request, opened by the lane (`lane.py release {v.text}`, lunate-lane#21).\n\n"
             "**Approving it is the release.** Once the maintainer approves this head, the lane enqueues it, tags "
             f"`{v.tag}` on the merged commit, waits for the Release workflow, fills the channels"
             + (", mirrors the tap and the bucket, runs the smoke and closes the milestone." if v.stable else
                " (not for a prerelease) and runs the smoke.")
-            + "\n\nBefore approving:\n\n"
+            + "\n\n" + sizes + "Before approving:\n\n"
             "- [ ] the changelog below reads right — it ships exactly as written\n"
             "- [ ] the terminal matrix (`docs/dev/distribution.md`, *Pre-release checks*)\n"
             "- [ ] README, guide and SECURITY re-read against the code (step 0)\n\n"
@@ -622,7 +660,11 @@ def step_pr(cfg: common.Config, v: Version, data: dict) -> str | None:
         except LaneError as exc:
             raise _kept(exc, worktree) from exc
         _drop(cfg, worktree)  # committed: the pull request is opened from the branch, not the worktree
-    body = release_body(v, common.git(cfg.checkout, "show", f"{branch}:CHANGELOG.md"))
+    changelog = common.git(cfg.checkout, "show", f"{branch}:CHANGELOG.md")
+    warnings = size_warnings(cut_fragments(cfg, branch), _section(changelog, v.text))
+    for warning in warnings:
+        common.log(JOB, f"{v.text}: changelog size — {warning}")
+    body = release_body(v, changelog, warnings)
     done = open_pr.open_pr(cfg.checkout, branch, f"chore(release): {v.text}", body, cfg.base, arm=False,
                            ready_only=True)
     common.log(JOB, f"{v.text}: opened the release pull request #{done['number']} — waits on the maintainer's approval")
