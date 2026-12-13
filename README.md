@@ -136,7 +136,14 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
      ("LAUNCH FAILED before the session started"), retried each tick, and in the digest as "launch failing:
      <reason>" (and `lane.py status`) until a session starts. After 6 launch failures in a row (about an hour of
      ticks) the card is parked as "launch failing: <reason>", with a comment: a parked card frees its WIP slot, and
-     one that never opened a pull request holds no area either, so one broken setup does not hold up its whole area. A push that fails after the worker made its
+     one that never opened a pull request holds no area either, so one broken setup does not hold up its whole area.
+     A **commit the sandbox refused** counts the same way, though its session ran (lunate-lane#111): when a tool
+     call's output shows git refused a write of the session's own branch ref or its reflog (`cannot lock ref` /
+     `unable to create directory for` / `Operation not permitted` on `refs/heads/wt/issue-N`), the run is no idle
+     run, rework round or fix, a NEEDS-PERSON the worker wrote about it parks nothing, nothing is pushed, and it is
+     logged ("LAUNCH FAILED in the session") and reported as "launch failing: lane: sandbox refused git ref write"
+     toward the same cap. A refused write of another ref (a session's `git fetch` touching `refs/remotes`) is not
+     one. A push that fails after the worker made its
      commits (#1087) is an infra failure too: the commits stay in the worktree, the run is not an idle run —
      neither is a later run that finds the work done and only has those commits to push — and it is logged
      ("PUSH FAILED"), in the digest as "push failing: <reason>" and in `lane.py status` until a push succeeds;
@@ -585,7 +592,9 @@ delivers it (cron mail, or the orchestrator's own scheduler capturing stdout). B
   (`harness.sandbox_profile`) that:
   - denies **every write** except: the session's own scratch (its HOME and TMPDIR) and worktree; what git needs to
     commit there (`.git/objects`, the worktree's own `.git/worktrees/<name>`, and for a worker its own
-    `refs/heads/wt/issue-N` and that ref's log — no other ref, since cleanup trusts `refs/remotes/origin`); the
+    `refs/heads/wt/issue-N` and that ref's log — no other ref, since cleanup trusts `refs/remotes/origin`; the
+    folders holding them, which git removes when gc packs the refs they held, are made by the driver before every
+    session, and the checkout is set to `gc.packRefs=false` when a branch worktree is cut — lunate-lane#111); the
     NuGet package cache the lane points sessions at; `/dev/null` and `/dev/tty`. Inside those, the worktree's
     `.git` pointer and the admin directory's `gitdir`, `commondir` and `config.worktree` stay denied. So the
     lane's code, its state, the checkout's config and hooks, the user's dotfiles (`~/.zshrc`, `~/.gitconfig`),

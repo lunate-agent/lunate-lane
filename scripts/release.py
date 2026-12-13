@@ -496,6 +496,7 @@ def _cut(cfg: common.Config, branch: str, name: str, subject: str) -> pathlib.Pa
     stale local branch is deleted only at its checked tip, only when it is this step's own and never reached origin."""
     repo, path = cfg.checkout, common.state_dir("worktrees") / name
     with common.checkout_lock():
+        common.keep_loose_refs(repo)  # its session commits on `branch` under the sandbox (lunate-lane#111)
         common.git(repo, "fetch", "-q", "--prune", "origin")
         base = common.git(repo, "rev-parse", f"origin/{cfg.base}").strip()
         on_origin = bool(common.git(repo, "ls-remote", "--heads", "origin", branch).strip())

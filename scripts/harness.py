@@ -348,8 +348,27 @@ def sandboxed(command: list, profile: pathlib.Path) -> list:
     return [SANDBOX_EXEC, "-f", str(profile), *command]
 
 
+def ensure_ref_dirs(cfg: common.Config, branch: str) -> None:
+    """The folders of `branch`'s ref and of its reflog in the checkout's `.git`, made by the driver — outside the
+    sandbox — before every session (lunate-lane#111). The sandbox lets a session write its own ref file, not create
+    the folder that holds it, and git removes a folder it has emptied: on 2026-12-13 at 09:11 an automatic gc packed
+    the checkout's refs, `refs/heads/wt/` went with them, and every worker's `git commit` failed with `unable to
+    create directory for .../refs/heads/wt/issue-N` until the lane's setup was fixed (#1155 and #1165 parked)."""
+    git_dir = common.checkout_git(cfg)
+    for ref in (git_dir / "refs" / "heads" / branch, git_dir / "logs" / "refs" / "heads" / branch):
+        try:
+            ref.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise HarnessError(f"the ref folder {ref.parent} could not be made ({exc.__class__.__name__}: {exc})") \
+                from exc
+
+
 def write_profile(cfg: common.Config, scratch: pathlib.Path, real_home: pathlib.Path | None = None, *,
                   worktree: pathlib.Path, branch: str | None = None) -> pathlib.Path:
+    """The session's sandbox profile, written to its scratch. With a `branch`, its ref folders are made first
+    (`ensure_ref_dirs`): every session's profile is written just before it starts."""
+    if branch:
+        ensure_ref_dirs(cfg, branch)
     path = scratch / "session.sb"
     try:
         path.write_text(sandbox_profile(cfg, real_home, scratch=scratch, worktree=worktree, branch=branch),
@@ -514,6 +533,40 @@ def _events(log_path: pathlib.Path):
             continue
         if isinstance(event, dict):
             yield event
+
+
+REF_REFUSED = "lane: sandbox refused git ref write"
+# git's words for a ref or reflog write it could not make; with "unable to create directory" (a ref folder) or
+# "Operation not permitted" on the same line, the sandbox refused it, not a concurrent lock
+_REF_WRITE = re.compile(r"cannot lock ref|unable to create directory for|unable to create '[^']*\.lock'|"
+                        r"unable to append to", re.I)
+_REFUSED = re.compile(r"unable to create directory|operation not permitted", re.I)
+
+
+def tool_output(log_path: pathlib.Path):
+    """Each finished tool call's output in a Pi (`tool_execution_end`) or Lunate (`tool_call_result`) event log:
+    what the tools printed, never the model's own text (which may quote it)."""
+    for event in _events(log_path):
+        if event.get("type") == "tool_execution_end":  # Pi
+            result = event.get("result")
+            for part in (result.get("content") if isinstance(result, dict) else None) or []:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    yield str(part.get("text") or "")
+        elif event.get("type") == "tool_call_result":  # Lunate
+            yield str(event.get("output") or "")
+
+
+def ref_write_refused(log_path: pathlib.Path, branch: str) -> str:
+    """git's line, if a tool call in this session was refused a write of the session's own branch ref or its reflog
+    (lunate-lane#111: `fatal: cannot lock ref 'HEAD': unable to create directory for .../refs/heads/wt/issue-1155`);
+    '' if none. A refused write of any other ref — a session's `git fetch` updating `refs/remotes`, which the sandbox
+    denies by design — is not one. An unreadable log raises HarnessError."""
+    own = re.compile(re.escape(f"refs/heads/{branch}") + r"(\.lock)?(?![\w/.-])")
+    for text in tool_output(log_path):
+        for line in text.splitlines():
+            if _REF_WRITE.search(line) and _REFUSED.search(line) and own.search(line):
+                return line.strip()
+    return ""
 
 
 def lunate_session_id(log_path: pathlib.Path) -> str:
@@ -1280,14 +1333,8 @@ def note_rework(card: int, pr: int, review: bool = True) -> int:
     return data[kind][str(int(pr))]
 
 
-def note_no_change(card: int, charged: dict) -> None:
-    """A finished rework whose only reason was a Decision, answered with no code change (lunate-lane#104): it is
-    no rework round and no idle run. `charged` is what its launch was charged (`attempts(card)["charged"]`, read
-    before `note_launched` clears it); that is handed back, as for a launch failure (#1061)."""
-    path = _attempts(card)
-    data = _read_attempts(path)
-    data["died"] = ""  # the session ran to its end
-    charged = _charged(charged)
+def _refund(data: dict, charged: dict) -> None:
+    """Hand back what a launch was charged (`_charged`): its idle run and its rework round or fix."""
     if charged.get("idle"):
         data["idle_runs"] = max(0, data["idle_runs"] - 1)
     if charged.get("kind") and charged.get("pr"):
@@ -1295,6 +1342,16 @@ def note_no_change(card: int, charged: dict) -> None:
         counts[pr] = counts.get(pr, 0) - 1
         if counts[pr] <= 0:
             del counts[pr]
+
+
+def note_no_change(card: int, charged: dict) -> None:
+    """A finished rework whose only reason was a Decision, answered with no code change (lunate-lane#104): it is
+    no rework round and no idle run. `charged` is what its launch was charged (`attempts(card)["charged"]`, read
+    before `note_launched` clears it); that is handed back, as for a launch failure (#1061)."""
+    path = _attempts(card)
+    data = _read_attempts(path)
+    data["died"] = ""  # the session ran to its end
+    _refund(data, _charged(charged))
     _write_attempts(path, data)
 
 
@@ -1337,17 +1394,31 @@ def note_launch_failure(card: int, reason: str) -> int:
     charged = data["charged"]
     if not charged:
         return 0
-    if charged["idle"]:
-        data["idle_runs"] = max(0, data["idle_runs"] - 1)
+    _refund(data, charged)
     if charged["kind"] and charged["pr"]:
-        counts, pr = data[charged["kind"]], str(charged["pr"])
-        counts[pr] = counts.get(pr, 0) - 1
-        if counts[pr] <= 0:
-            del counts[pr]
         data["no_ask"] = charged["no_ask"]
     first = next((line.strip() for line in str(reason).splitlines() if line.strip()), "no reason given")
     data["charged"], data["launch"] = {}, first[:DIED_LIMIT]
     data["launch_failures"] += 1
+    _write_attempts(path, data)
+    return data["launch_failures"]
+
+
+def note_ref_refused(card: int, charged: dict, reason: str, before: int = 0) -> int:
+    """A session the sandbox refused its commit (`ref_write_refused`, lunate-lane#111): the lane's setup failed,
+    not the worker, so it is a launch failure though its session ran. `charged` — what its launch was charged, read
+    before `note_launched` cleared it — is handed back, with a pending no-ask, and the failures in a row are
+    counted with `reason`, continuing `before`: the count `note_launched` cleared when this session started.
+    Returns that count, this one included."""
+    path = _attempts(card)
+    data = _read_attempts(path)
+    charged = _charged(charged)
+    _refund(data, charged)
+    if charged.get("kind") and charged.get("pr"):
+        data["no_ask"] = charged["no_ask"]
+    first = next((line.strip() for line in str(reason).splitlines() if line.strip()), REF_REFUSED)
+    data["charged"], data["launch"], data["died"] = {}, first[:DIED_LIMIT], ""
+    data["launch_failures"] = max(int(before), data["launch_failures"]) + 1
     _write_attempts(path, data)
     return data["launch_failures"]
 
