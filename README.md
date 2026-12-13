@@ -303,7 +303,10 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
    request than the one sent (it recorded `MERGE` on #813, armed with `SQUASH`); the log shows both, and what
    actually lands is checked on the merged commit's parent count. The final report is scanned before posting: anything token- or key-shaped (GitHub
    tokens, `sk-` keys, private-key blocks, AWS keys, JWTs, `key=…`/`token=…` assignments, long opaque strings, or
-   the model credential itself) has each matched span replaced by `[redacted: <kind>]` and the rest is posted; the
+   the model credential itself) has each matched span replaced by `[redacted: <kind>]` and the rest is posted (a
+   repository path is no opaque string when it names a file in the worktree, or when every `/`-separated segment
+   is a plain name — no `+`, `=` or empty segment, none itself a long mixed run — and the last has an extension:
+   lunate-lane#100; a `/` alone exempts nothing, since AWS secret keys and base64 carry it); the
    worker log names each kind, and the full message stays in the local session log. That log and Pi's own
    session files never hold the model key either: the session's environment carries it (Pi needs it), so a tool
    call that prints the environment would otherwise write it there (five worker sessions did, 2026-11-13/14).
