@@ -27,8 +27,8 @@ uses and say so in your final report.
   never creates a container VM (`podman machine`, `docker machine`, colima, lima). An eval starts containers and
   spends the model allowance the lane shares; the sandbox refuses all of them. **If an acceptance check needs a
   measured run** — a benchmark, an eval, a rate or a timing from running the agent or a model — do not produce
-  it, even when a review asks for one: write in this pull request's `changes/<pr>.md` that check <n> needs a
-  measured run and what to run, deliver the rest, and stop. The maintainer runs it after the merge. A check that
+  it, even when a review asks for one: say in your report that check <n> needs a measured run and what to
+  run, deliver the rest, and stop. The maintainer runs it after the merge. A check that
   needs a container runtime for anything else cannot run here either: say so in your report.
 - Stay inside the issue's acceptance — the card's checks plus the specs below. An unrelated improvement is a new
   issue, not a commit here.
@@ -55,7 +55,7 @@ the code is done and verified — nothing follows it, not a formatting run, not 
 `openspec validate --all --strict`.
 
 If the card does not change behaviour (a cleanup, docs or CI change), it needs no OpenSpec change: say why in
-your final report and in the changes fragment.
+your final report.
 
 **A conflict in `openspec/specs/**` is never resolved by hand.** Revert the archive commit (`git revert
 <archive commit>`), merge `origin/{{BASE}}` (`git merge origin/{{BASE}}`), then re-archive
@@ -69,11 +69,20 @@ specs and the code — nobody will answer them for you.
 
 {{FRAGMENT_RULE}}
 
-**Statements a reviewer needs go into the changes fragment or the proposal, not the PR body.** You cannot
-edit the pull request's description, and nobody reads the card's comments for you: a callout, a triage, why a fix
-has no OpenSpec change, the Decision a change relies on — commit it in `changes/<n>.md` or the OpenSpec
-change's `proposal.md` (a release card, which has no fragment, uses the proposal). The reviewer checks it
-there and nowhere else.
+**The fragment is release notes, nothing else.** It ships word for word in the release's changelog to people
+who use Lunate (lunate-lane#108: the 0.10.0 changelog ran to 564 lines of review triage and rework history).
+Each bullet says what changed for someone using Lunate — what they can now do, what behaves differently, what
+no longer breaks — in 1–3 sentences, under `### Added`, `### Changed` or `### Fixed`. Never write into it a
+triage, the rework history, a response to a review, an acceptance check's status (met, not met, needs a
+measured run), why there is no OpenSpec change, a Decision reference, CI history, or anything addressed to the
+reviewer: the reviewer blocks a fragment that does.
+
+**Statements a reviewer needs go into your report, not the fragment.** You cannot edit the pull request's
+description; your final report (below) stands in for it: the lane posts it on the pull request, and the reviewer
+reads it. A triage, why a fix has no OpenSpec change, the Decision a change relies on, how you answered each
+review finding, each acceptance check's status — put them there, or in the OpenSpec change's `proposal.md` (a
+release card, which has no fragment, uses the proposal). Each report replaces the last for the reviewer, so a
+rework's report states all of it again, as it stands now.
 
 ## Tests: run only the named ones
 
@@ -118,7 +127,7 @@ the work done.
 **An acceptance check is never a maintainer step on your say.** Only the items the card itself lists under
 "## Maintainer steps" are the maintainer's. Every acceptance check is yours to deliver in this pull request — a
 comparison included (#1035 merged with card #1028's benchmark unmet because its report called it "a maintainer
-step after merge") — except a measured run, which you state in `changes/<pr>.md` and stop (above). Never call an acceptance check a maintainer step, and never write one
+step after merge") — except a measured run, which you state in your report and stop (above). Never call an acceptance check a maintainer step, and never write one
 into the repository's docs as one. If one cannot be done in a pull request, say so plainly in your report — what
 it needs and from where — and deliver the rest: the reviewer sends the pull request back for it, and a person
 decides whether the card moves it to its Maintainer steps — never report NEEDS-PERSON for it (a NEEDS-PERSON

@@ -710,7 +710,8 @@ version = sys.argv[sys.argv.index("--release") + 1] if "--release" in sys.argv e
 if version:
     root = pathlib.Path(".")
     log = root / "CHANGELOG.md"
-    log.write_text(log.read_text().replace("## [Unreleased]", "## [Unreleased]\\n\\n## [" + version + "] - 2026-11-21"))
+    notes = "".join("\\n" + f.read_text() for f in sorted((root / "changes").glob("[0-9]*.md")))
+    log.write_text(log.read_text().replace("## [Unreleased]", "## [Unreleased]\\n\\n## [" + version + "] - 2026-11-21\\n" + notes))
     props = root / "Directory.Build.props"
     props.write_text(props.read_text().replace("0.4.0", version))
     for f in (root / "changes").glob("*.md"):
@@ -737,7 +738,7 @@ if version:
         self.out.stop()
         self.state.close()
 
-    def seed(self, stray: str = "no") -> None:
+    def seed(self, stray: str = "no", fragments: dict | None = None) -> None:
         (self.clone / "scripts").mkdir(exist_ok=True)
         (self.clone / "changes").mkdir(exist_ok=True)
         (self.clone / "scripts" / "changelog-assemble").write_text(self.ASSEMBLE.replace("{stray}", stray))
@@ -745,6 +746,8 @@ if version:
         (self.clone / "Directory.Build.props").write_text("<Project><PropertyGroup><Version>0.4.0</Version>"
                                                          "</PropertyGroup></Project>\n")
         (self.clone / "changes" / "900.md").write_text("### Added\n\n- a thing (#900).\n")
+        for name, text in (fragments or {}).items():
+            (self.clone / "changes" / name).write_text(text)
         git(self.clone, "add", "-A")
         git(self.clone, "commit", "-q", "-m", "seed")
         git(self.clone, "push", "-q", "origin", "HEAD:main")
@@ -765,6 +768,39 @@ if version:
         changed = git(self.clone, "show", "--name-status", "--format=", "release/0.5.0").split("\n")
         self.assertEqual(sorted(changed), ["D\tchanges/900.md", "M\tCHANGELOG.md", "M\tDirectory.Build.props"])
         self.assertFalse((self.cfg.state / "worktrees" / "release-0.5.0").exists(), "the worktree is removed")
+
+    def open_release(self) -> str:
+        opened = []
+        with mock.patch.object(release, "_pull_for", return_value=None), \
+                mock.patch.object(harness, "_git_identity", return_value={"name": "T", "email": "t@example.com"}), \
+                mock.patch.object(open_pr, "open_pr", side_effect=lambda *a, **k: opened.append(a) or {"number": 1167}):
+            release.step_pr(self.cfg, release.parse("0.5.0"), {})
+        (args,) = opened
+        return args[3]
+
+    def test_108_a_long_fragment_and_a_long_section_are_warned_in_the_body_and_the_log(self) -> None:
+        """lunate#1167 (0.10.0) assembled 564 lines of changelog, most of it review narration from fragments."""
+        narration = "### Fixed\n\n" + "".join(f"- The triage, for the reviewer: point {i}.\n" for i in range(18))
+        short = "### Added\n\n" + "".join(f"- user-facing change {i}.\n" for i in range(13))  # 14 lines: no warning
+        self.seed(fragments={"1153.md": narration, **{f"{1200 + i}.md": short for i in range(10)}})
+        body = self.open_release()
+        self.assertIn("## [0.5.0] - 2026-11-21", body)
+        self.assertIn("The triage, for the reviewer: point 17.", body, "the fake assembles the fragments")
+        sizes = body[body.index("**Changelog size"):body.index("Before approving:")]
+        self.assertIn("- `changes/1153.md` is 19 lines (over 15)", sizes)
+        self.assertNotIn("changes/12", sizes, "a 14-line fragment is under the limit")
+        self.assertRegex(sizes, r"- the assembled section is \d+ lines \(over 150\)")
+        self.assertLess(body.index("**Changelog size"), body.index("- [ ] the changelog below reads right"))
+        logged = sys.stdout.getvalue()
+        self.assertIn("0.5.0: changelog size — `changes/1153.md` is 19 lines", logged)
+        self.assertIn("0.5.0: changelog size — the assembled section is", logged)
+
+    def test_108_a_cut_under_both_limits_gets_no_warning(self) -> None:
+        self.seed(fragments={"901.md": "### Fixed\n\n" + "".join(f"- fix {i}.\n" for i in range(14))})  # 15 lines
+        body = self.open_release()
+        self.assertIn("- fix 13.", body)
+        self.assertNotIn("Changelog size", body)
+        self.assertNotIn("changelog size", sys.stdout.getvalue())
 
     def test_a_failed_open_is_retried_from_the_commit_without_assembling_again(self) -> None:
         self.seed()

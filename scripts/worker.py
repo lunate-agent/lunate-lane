@@ -333,8 +333,9 @@ def brief(cfg: common.Config, issue: dict, worktree: pathlib.Path, pr: int | Non
                     "`changes/<n>.md` fragment of its own. Statements a reviewer needs go into the OpenSpec change's "
                     "`proposal.md` instead, never the PR body.")
     elif fragments:
-        fragment = (f"Never edit `CHANGELOG.md`. Write the change's line(s) to {fragment_name}, under the release's "
-                    "own headings (look at the existing files in `changes/`), and commit it before the archive.")
+        fragment = (f"Never edit `CHANGELOG.md`. Write the change's release note to {fragment_name}, under the "
+                    "release's own headings (look at the existing files in `changes/`), and commit it before the "
+                    "archive.")
     else:
         fragment = "The `changes/` fragment convention is not on main yet: do not edit `CHANGELOG.md`, add nothing."
     rework = ""
