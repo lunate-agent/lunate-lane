@@ -262,7 +262,9 @@ def sandbox_profile(cfg: common.Config, real_home: pathlib.Path | None = None, *
 
         the session's scratch (its HOME and TMPDIR) and its worktree;
         what git needs to commit there — `.git/objects`, the worktree's own `.git/worktrees/<name>`, and for a
-        worker its own branch ref and that ref's log (not other refs: cleanup trusts `refs/remotes/origin`);
+        worker its own branch ref and that ref's log, and the creation of their leading folders (`refs/heads/wt`,
+        `logs/refs/heads/wt`: the folder itself, nothing in it — lunate-lane#113) (not other refs: cleanup trusts
+        `refs/remotes/origin`, and another card's branch is not this session's);
         the NuGet package cache the lane points sessions at; /dev/null and /dev/tty;
         (never a container VM's state, read or written: `VM_STATE`, and the VM helpers in `VM_TOOLS` are never run;
         no container client runs, `CONTAINER_TOOLS`, no engine socket is connected to, `CONTAINER_SOCKETS`, and
@@ -285,6 +287,9 @@ def sandbox_profile(cfg: common.Config, real_home: pathlib.Path | None = None, *
     if branch:
         for ref in (git_dir / "refs" / "heads" / branch, git_dir / "logs" / "refs" / "heads" / branch):
             allowed += [_rx(form, r"(\.lock)?") for form in _forms([ref])]
+            # the ref's leading folders themselves, never what is in them (lunate-lane#113): git mkdir()s one that
+            # is missing, and the sandbox's EPERM is no EEXIST to it; other cards' refs in it stay denied
+            allowed += [f"(literal {_sbpl(form)})" for form in _forms(leading_folders(ref, branch))]
     packages = real_home / ".nuget" / "packages"
     if packages.is_dir():
         allowed += [f"(subpath {_sbpl(p)})" for p in _forms([packages])]
@@ -348,6 +353,12 @@ def sandboxed(command: list, profile: pathlib.Path) -> list:
     return [SANDBOX_EXEC, "-f", str(profile), *command]
 
 
+def leading_folders(ref: pathlib.Path, branch: str) -> list[pathlib.Path]:
+    """The folders between `refs/heads` (or `logs/refs/heads`) and `ref`, the path of `branch`'s ref in it:
+    `wt` for `wt/issue-3`, none for `main`."""
+    return [ref.parents[i] for i in range(branch.count("/"))]
+
+
 def ensure_ref_dirs(cfg: common.Config, branch: str) -> None:
     """The folders of `branch`'s ref and of its reflog in the checkout's `.git`, made by the driver — outside the
     sandbox — before every session (lunate-lane#111). The sandbox lets a session write its own ref file, not create
@@ -363,12 +374,50 @@ def ensure_ref_dirs(cfg: common.Config, branch: str) -> None:
                 from exc
 
 
+def materialise_ref(cfg: common.Config, branch: str) -> str:
+    """Write `branch` as a loose ref, at the commit it is at, when it is only in `packed-refs` (lunate-lane#113).
+    Returns that commit, or '' when there was nothing to write: the ref is loose already, or there is no branch.
+
+    A packed-only branch is what git's automatic gc left on 2026-12-13 (#1155, #1165, #1157, #1164 parked): a
+    loose ref keeps its folder in place, and the session's first commit then updates a file it is allowed to
+    write. `git update-ref <ref> <sha> <sha>` cannot do this — with old == new it writes nothing — so the file is
+    written here, the way git writes one: under `<ref>.lock`, made exclusively (a git holding it is refused, not
+    waited for), then renamed into place. Nothing moves: the value is the one the branch has."""
+    git_dir = common.checkout_git(cfg)
+    loose = git_dir / "refs" / "heads" / branch
+    if loose.exists() or loose.is_symlink():
+        return ""
+    listed = common.git(cfg.checkout, "for-each-ref", "--format=%(refname) %(objectname)", f"refs/heads/{branch}")
+    sha = next((line.split()[1] for line in listed.splitlines() if line.split()[0] == f"refs/heads/{branch}"), "")
+    if not sha:
+        return ""
+    lock = loose.with_name(loose.name + ".lock")
+    try:
+        fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    except OSError as exc:
+        raise HarnessError(f"the loose ref {loose} could not be written: {lock} "
+                           f"({exc.__class__.__name__}: {exc})") from exc
+    try:
+        with os.fdopen(fd, "w") as out:
+            out.write(sha + "\n")
+        if loose.exists() or loose.is_symlink():  # a git wrote it between the look and the lock: its value stands
+            lock.unlink()
+            return ""
+        os.replace(lock, loose)
+    except OSError as exc:
+        lock.unlink(missing_ok=True)
+        raise HarnessError(f"the loose ref {loose} could not be written ({exc.__class__.__name__}: {exc})") from exc
+    return sha
+
+
 def write_profile(cfg: common.Config, scratch: pathlib.Path, real_home: pathlib.Path | None = None, *,
                   worktree: pathlib.Path, branch: str | None = None) -> pathlib.Path:
     """The session's sandbox profile, written to its scratch. With a `branch`, its ref folders are made first
-    (`ensure_ref_dirs`): every session's profile is written just before it starts."""
+    (`ensure_ref_dirs`) and a packed-only branch is written as a loose ref (`materialise_ref`): every session's
+    profile is written just before it starts."""
     if branch:
         ensure_ref_dirs(cfg, branch)
+        materialise_ref(cfg, branch)
     path = scratch / "session.sb"
     try:
         path.write_text(sandbox_profile(cfg, real_home, scratch=scratch, worktree=worktree, branch=branch),

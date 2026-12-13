@@ -85,6 +85,8 @@ def _prepare_worktree(cfg: common.Config, number: int) -> pathlib.Path:
     remote = ref_exists(repo, f"refs/remotes/origin/{branch}")
     if (path / ".git").exists():
         current = common.wt_git(cfg, path, "rev-parse", "--abbrev-ref", "HEAD")
+        if current == "HEAD" and reattach(cfg, path, number, locked=True):
+            current = branch  # an earlier session left it detached on work that continues the branch (#113)
         if current != branch:
             raise WorktreeError(f"the worktree {path} is on {current!r}, not {branch!r}")
     elif path.exists():
@@ -104,6 +106,47 @@ def _prepare_worktree(cfg: common.Config, number: int) -> pathlib.Path:
     if remote:
         reconcile(cfg, path, number)
     return path
+
+
+def reattach(cfg: common.Config, path: pathlib.Path, number: int, *, locked: bool = False) -> str:
+    """A worktree a session left on a detached HEAD, put back on `wt/issue-<n>` (lunate-lane#113). When the
+    detached commit is the branch's or descends from it, the branch is moved to it from the host — fast-forward
+    only, and only from the value it was read at — and the worktree's HEAD names the branch again; its files and
+    index are not touched. Returns what was done ('' when nothing was: HEAD is on a branch, or the detached commit
+    does not descend from the branch, which is logged and left for a person).
+
+    #1155 on 2026-12-13: the sandbox refused its branch ref, its session committed `0f657d00` on a detached HEAD
+    above the branch's `15449c32`, and every later launch was refused as "on 'HEAD', not 'wt/issue-1155'".
+    `locked`: the caller holds the checkout lock already."""
+    if not locked:
+        with common.checkout_lock():
+            return reattach(cfg, path, number, locked=True)
+    repo, branch, job = cfg.checkout, f"wt/issue-{number}", f"worker-{number}"
+    if common.wt_git(cfg, path, "rev-parse", "--abbrev-ref", "HEAD") != "HEAD":
+        return ""
+    head = common.wt_git(cfg, path, "rev-parse", "HEAD")
+    if not ref_exists(repo, f"refs/heads/{branch}"):
+        common.log(job, f"the worktree {path} is detached at {head[:9]} and {branch} does not exist — left as it is")
+        return ""
+    tip = common.git(repo, "rev-parse", f"refs/heads/{branch}")
+    if not is_ancestor(repo, tip, head):
+        common.log(job, f"the worktree {path} is detached at {head[:9]}, which does not descend from {branch} at "
+                        f"{tip[:9]} — not moved; a person decides which to keep")
+        return ""
+    holder = worktrees(repo).get(branch)
+    if holder is not None and holder.resolve() != path.resolve():
+        common.log(job, f"the worktree {path} is detached at {head[:9]}, but {branch} is checked out in {holder} — "
+                        "not moved")
+        return ""
+    if head != tip:
+        common.git(repo, "update-ref", "-m", f"lane: fast-forward to the detached HEAD of {path.name}",
+                   f"refs/heads/{branch}", head, tip)
+    common.wt_git(cfg, path, "symbolic-ref", "-m", "lane: re-attach", "HEAD", f"refs/heads/{branch}")
+    what = (f"the session left the worktree detached at {head[:9]}: {branch} fast-forwarded from {tip[:9]} and the "
+            "worktree re-attached" if head != tip else
+            f"the session left the worktree detached at {branch}'s {head[:9]}: re-attached")
+    common.log(job, what)
+    return what
 
 
 def is_ancestor(repo: pathlib.Path, older: str, newer: str) -> bool:
@@ -650,6 +693,10 @@ def finish(cfg: common.Config, number: int, worktree: pathlib.Path, outcome: har
            session_log: pathlib.Path, resume: bool = False, build_failing: list | None = None, *,
            decision: str = "", rework_pr: int | None = None, charged: dict | None = None, launches: int = 0) -> int:
     job = f"worker-{number}"
+    try:  # first, so nothing below — the refusal included — leaves work stranded off the branch (#113)
+        reattach(cfg, worktree, number)
+    except LaneError as exc:
+        common.log(job, f"could not check the worktree for a detached HEAD — {exc}")
     try:
         refused = harness.ref_write_refused(session_log, f"wt/issue-{number}")
     except harness.HarnessError as exc:  # unreadable: the ordinary finish, which reads the log again and says so

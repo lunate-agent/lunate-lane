@@ -143,7 +143,11 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
      run, rework round or fix, a NEEDS-PERSON the worker wrote about it parks nothing, nothing is pushed, and it is
      logged ("LAUNCH FAILED in the session") and reported as "launch failing: lane: sandbox refused git ref write"
      toward the same cap. A refused write of another ref (a session's `git fetch` touching `refs/remotes`) is not
-     one. A push that fails after the worker made its
+     one. A session that ends on a **detached HEAD** (lunate-lane#113: #1155 committed there when its branch ref
+     was refused) has its branch fast-forwarded to it from the host and the worktree re-attached, before anything
+     else is decided — only when the detached commit is the branch's or descends from it; one that does not is
+     logged and left, and the next launch is refused as before. A worktree an earlier session left detached the same
+     way is re-attached when the next launch prepares it. A push that fails after the worker made its
      commits (#1087) is an infra failure too: the commits stay in the worktree, the run is not an idle run —
      neither is a later run that finds the work done and only has those commits to push — and it is logged
      ("PUSH FAILED"), in the digest as "push failing: <reason>" and in `lane.py status` until a push succeeds;
@@ -593,8 +597,12 @@ delivers it (cron mail, or the orchestrator's own scheduler capturing stdout). B
   - denies **every write** except: the session's own scratch (its HOME and TMPDIR) and worktree; what git needs to
     commit there (`.git/objects`, the worktree's own `.git/worktrees/<name>`, and for a worker its own
     `refs/heads/wt/issue-N` and that ref's log — no other ref, since cleanup trusts `refs/remotes/origin`; the
-    folders holding them, which git removes when gc packs the refs they held, are made by the driver before every
-    session, and the checkout is set to `gc.packRefs=false` when a branch worktree is cut — lunate-lane#111); the
+    folders holding them, which git removes when gc packs the refs they held, may be created by the session (the
+    folder itself, `refs/heads/wt` and `logs/refs/heads/wt`, never another card's ref in it — lunate-lane#113) and
+    are made by the driver before every session too; a branch that is only in `packed-refs` is written as a loose
+    ref at the commit it is already at before every session (`harness.materialise_ref`: written directly under
+    `<ref>.lock`, since `git update-ref` with an unchanged value writes nothing); and the checkout is set to
+    `gc.packRefs=false` when a branch worktree is cut — lunate-lane#111); the
     NuGet package cache the lane points sessions at; `/dev/null` and `/dev/tty`. Inside those, the worktree's
     `.git` pointer and the admin directory's `gitdir`, `commondir` and `config.worktree` stay denied. So the
     lane's code, its state, the checkout's config and hooks, the user's dotfiles (`~/.zshrc`, `~/.gitconfig`),
