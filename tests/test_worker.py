@@ -1485,6 +1485,27 @@ class DetachedHeadTests(DriveCase):
         self.assertIn("is on 'HEAD', not 'wt/issue-3'", str(caught.exception))
 
 
+class ReportPathTests(DriveCase):
+    """lunate-lane#100: a final message quoting a repository path is posted as it is; a real key beside it is not."""
+
+    def test_a_path_is_posted_and_a_key_beside_it_is_marked(self) -> None:
+        path = "eval/swebench/runs/1044-frontier-framed/README.md"
+        key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        harness.note_attempt(3)
+        with self.fake_session(text=f"done: 1. met — see {path}"):
+            worker.drive(self.cfg, 3, None)
+        (_, body), = self.comments
+        self.assertIn(f"see {path}", body)
+        self.assertNotIn("[redacted", body)
+        self.comments.clear()
+        with self.fake_session(text=f"done: 1. met — see {path}; the key was {key}"):
+            worker.drive(self.cfg, 3, None)
+        (_, body), = self.comments
+        self.assertIn(f"see {path}", body)
+        self.assertIn("[redacted: opaque key-like string]", body)
+        self.assertNotIn(key, body)
+
+
 class ReleaseBriefTests(unittest.TestCase):
     """D: a release card may edit CHANGELOG.md and needs no fragment; every other card keeps the rule."""
 

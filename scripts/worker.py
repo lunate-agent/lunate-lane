@@ -674,9 +674,9 @@ def harness_for(cfg: common.Config, number: int, issue: dict, job: str) -> str:
     return harness.LUNATE
 
 
-def person_reason(cfg: common.Config, report: str) -> str | None:
+def person_reason(cfg: common.Config, report: str, root: pathlib.Path | None = None) -> str | None:
     """The worker's `NEEDS-PERSON: <reason>`, if its final message has one, with anything secret-shaped in it
-    redacted, as in the report itself."""
+    redacted, as in the report itself (a path in `root`, the worktree, is not: lunate-lane#100)."""
     reason = github.needs_person(report)
     if reason is None:
         raw = github.raw_needs_person(report)
@@ -684,9 +684,9 @@ def person_reason(cfg: common.Config, report: str) -> str | None:
             # (one that asks for nothing is not raw: `empty_needs_person`, a rework round)
             common.log("worker", "NEEDS-PERSON about a maintainer step after merge is not a park — it is for the "
                                  "maintainer after the merge: " + secret_scan.redact(
-                                     raw, (harness.read_credential(cfg),))[0][:200])
+                                     raw, (harness.read_credential(cfg),), root)[0][:200])
         return None
-    return secret_scan.redact(reason, (harness.read_credential(cfg),))[0]
+    return secret_scan.redact(reason, (harness.read_credential(cfg),), root)[0]
 
 
 def finish(cfg: common.Config, number: int, worktree: pathlib.Path, outcome: harness.Outcome, start_head: str,
@@ -717,7 +717,7 @@ def finish(cfg: common.Config, number: int, worktree: pathlib.Path, outcome: har
         report = harness.last_text(session_log).strip() or "(the session left no final message)"
     except harness.HarnessError as exc:
         report = f"(the session's final message could not be read: {exc})"
-    person = None if outcome.stalled else person_reason(cfg, report)
+    person = None if outcome.stalled else person_reason(cfg, report, worktree)
     # a NEEDS-PERSON that asks a person for nothing (#789: "none.") is no park: never armed, and the draft goes
     # back to the worker as a review round (the feeder reads `note_no_ask`)
     empty = None if outcome.stalled or person is not None else github.empty_needs_person(report)
@@ -729,7 +729,8 @@ def finish(cfg: common.Config, number: int, worktree: pathlib.Path, outcome: har
     why = None if outcome.stalled else github.no_change_reason(report)
     if decision and rework_pr and why and person is None and empty is None \
             and found == ["the session made no new commit"]:
-        answered = answer_no_change(cfg, number, rework_pr, start_head, decision, why, report, outcome, charged or {})
+        answered = answer_no_change(cfg, number, rework_pr, start_head, decision, why, report, outcome, charged or {},
+                                    root=worktree)
         if answered is not None:
             return answered
     idle, parked_now = harness.note_run(number, common.wt_git(cfg, worktree, "rev-parse", "HEAD") != start_head)
@@ -797,7 +798,7 @@ def finish(cfg: common.Config, number: int, worktree: pathlib.Path, outcome: har
     elif found:
         lines.append(f"**Incomplete — the pull request stays a draft and auto-merge is {result['auto_merge']}:** "
                      + "; ".join(found) + ".")
-    report, kinds = secret_scan.redact(report, (harness.read_credential(cfg),))
+    report, kinds = secret_scan.redact(report, (harness.read_credential(cfg),), worktree)
     if outcome.stalled:  # the session never wrote a report: its last output is a raw tail, kept out of the comment
         common.log(job, f"the session was stopped; its last output, not posted (full session log {session_log}):\n"
                         + report[-STOPPED_TAIL:])
@@ -827,7 +828,8 @@ def finish(cfg: common.Config, number: int, worktree: pathlib.Path, outcome: har
 
 
 def answer_no_change(cfg: common.Config, number: int, pr: int, start_head: str, decision: str, why: str,
-                     report: str, outcome: harness.Outcome, charged: dict) -> int | None:
+                     report: str, outcome: harness.Outcome, charged: dict,
+                     root: pathlib.Path | None = None) -> int | None:
     """A rework whose only reason was a Decision ended with `NO-CHANGE-REQUIRED: <why>` and no commit
     (lunate-lane#104): post that on the pull request, citing the Decision, and request a re-review — the reviewer
     bot's standing review on the head is dismissed, so the review tick reviews it again. The run's fix round and
@@ -843,8 +845,8 @@ def answer_no_change(cfg: common.Config, number: int, pr: int, start_head: str, 
         common.log(job, f"NO-CHANGE-REQUIRED not posted: card #{number} was parked while this run worked")
         return None
     known = (harness.read_credential(cfg),)
-    why, _ = secret_scan.redact(why, known)
-    report, kinds = secret_scan.redact(report, known)
+    why, _ = secret_scan.redact(why, known, root)
+    report, kinds = secret_scan.redact(report, known, root)
     for kind in kinds:
         common.log(job, f"the session's final message holds something shaped like a {kind} — redacted before posting")
     open_pr.comment(pr, "\n".join([

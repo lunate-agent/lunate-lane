@@ -665,6 +665,68 @@ class RefRefusedAccountingTests(unittest.TestCase):
         self.assertEqual((harness.attempts(5)["fixes"], harness.attempts(5)["idle_runs"]), ({}, 0))
 
 
+class SecretPathTests(unittest.TestCase):
+    """lunate-lane#100: worker-1140's report (2026-12-10) was withheld for quoting a repository path, a 44-character
+    run starting `eval/s`. A path is exempt only when it names a file in the worktree or is a plain path with an
+    extension; a `/` alone is no evidence."""
+
+    PATH = "eval/swebench/runs/1044-frontier-framed/README.md"
+    AWS_SECRET = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"  # 40 of [A-Za-z0-9/+=], AWS's documented example shape
+    OPAQUE = "opaque key-like string"
+
+    def setUp(self) -> None:
+        self.root = pathlib.Path(__import__("tempfile").mkdtemp(prefix="lane-paths-"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def kind(self, text: str, root=None):
+        return secret_scan.secret_kind(text, root=root)
+
+    def test_1140s_path_is_not_a_key(self) -> None:
+        self.assertTrue(secret_scan._OPAQUE.search(self.PATH), "the run the scanner saw: it stops before `.md`")
+        for text in (self.PATH, f"see {self.PATH}.", f"`{self.PATH}`", f"./{self.PATH}"):
+            with self.subTest(text=text):
+                self.assertIsNone(self.kind(text))
+                self.assertEqual(secret_scan.redact(text), (text, ()))
+
+    def test_aws_secret_keys_and_base64_are_still_caught(self) -> None:
+        for text in (self.AWS_SECRET, "wJalrXUtnFEMI+K7MDENG/bPxRfiCYEXAMPLEKEY", "aws_secret " + self.AWS_SECRET + " end",
+                     "QmFzZTY0IGJsb2IgdGhhdCBpcyBsb25nZXI/dGhhbiAzMiBjaGFycw==",
+                     "QmFzZTY0IGJsb2IgdGhhdCBpcyBsb25nZXI/dGhhbiAzMiBjaGFycw"):
+            with self.subTest(text=text):
+                self.assertEqual(self.kind(text), self.OPAQUE)
+                self.assertIn("[redacted: opaque key-like string]", secret_scan.redact(text)[0])
+
+    def test_a_path_shape_is_exempt_only_under_the_two_conditions(self) -> None:
+        cases = {
+            "a segment with +": "eval/swebench/runs/1044+frontier-framed/README.md",
+            "a segment with =": "eval/swebench/runs/1044=frontier-framed/README.md",
+            "no extension": "eval/swebench/runs/1044-frontier-framed/README",
+            "an empty segment": "eval/swebench//runs/1044-frontier-framed/README.md",
+        }
+        for what, text in cases.items():
+            with self.subTest(what):
+                self.assertEqual(self.kind(text), self.OPAQUE)
+        no_extension = "eval/swebench/runs/1044-frontier-framed/RunLog"  # exists in the worktree: condition 1
+        (self.root / no_extension).parent.mkdir(parents=True)
+        (self.root / no_extension).write_text("x\n")
+        self.assertEqual(self.kind(no_extension), self.OPAQUE, "without the worktree it is not known to be a file")
+        self.assertIsNone(self.kind(no_extension, self.root))
+        self.assertIsNone(self.kind(str(self.root / no_extension), self.root), "absolute, inside the worktree")
+        self.assertEqual(self.kind("eval/swebench/runs/1044-frontier-framed/Other1", self.root), self.OPAQUE)
+
+    def test_a_secret_wearing_a_path_shape_still_trips(self) -> None:
+        for text in ("keys/aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zQ.pem", "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zQ7.txt",
+                     "eval/" + self.AWS_SECRET.replace("/", "") + ".md"):
+            with self.subTest(text=text):
+                self.assertEqual(self.kind(text), self.OPAQUE)
+
+    def test_a_file_outside_the_worktree_is_no_exemption(self) -> None:
+        outside = self.root.parent / f"{self.root.name}-Outside1Key/a1B2c3D4e5F6g7H8i9J0k"
+        self.assertEqual(self.kind(f"../{outside.parent.name}/{outside.name}", self.root), self.OPAQUE)
+
+
 class SecretShapeTests(unittest.TestCase):
     def test_token_and_key_shapes_are_caught(self) -> None:
         cases = {
