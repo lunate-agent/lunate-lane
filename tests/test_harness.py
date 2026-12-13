@@ -310,6 +310,47 @@ class WriteSandboxTests(HarnessCase):
         done = subprocess.run(harness.sandboxed(["/bin/sh", "-c", script], self.sb), capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
 
+    def pack_refs(self) -> None:
+        """What git's automatic gc did to ~/dev/lunate on 2026-12-13 at 09:11: every ref packed, and the emptied
+        `refs/heads/wt/` removed with them. The reflog folder goes too, as when the last wt branch is deleted."""
+        subprocess.run(["git", "-C", str(self.cfg.checkout), "pack-refs", "--all"], check=True)
+        shutil.rmtree(self.git_dir / "logs" / "refs" / "heads" / "wt")
+        self.assertFalse((self.git_dir / "refs" / "heads" / "wt").exists(), "pack-refs removed the folder")
+
+    COMMIT = 'echo y > f && git add f && git -c user.name=w -c user.email=w@x -c gc.auto=0 commit -qm w'
+
+    def test_111_a_profile_written_before_the_pack_refuses_the_commit_with_gits_words(self) -> None:
+        """The bug itself: the sandbox allows the ref file, not its folder."""
+        self.pack_refs()
+        done = subprocess.run(harness.sandboxed(["/bin/sh", "-c", f'cd "{self.wt}" && {self.COMMIT}'], self.sb),
+                              capture_output=True, text=True)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("refs/heads/wt/issue-3", done.stderr)
+        self.assertRegex(done.stderr, r"cannot lock ref .*unable to create directory for")
+
+    def test_111_after_pack_refs_a_session_still_commits_on_its_branch(self) -> None:
+        """lunate-lane#111: refs packed, then a session starts and commits — the harness made the folders again."""
+        self.pack_refs()
+        before = subprocess.run(["git", "-C", str(self.cfg.checkout), "rev-parse", "wt/issue-3"], check=True,
+                                capture_output=True, text=True).stdout.strip()
+        self.fake_pi(f'{self.COMMIT} || exit 9\necho \'{event("committed")}\'\n')
+        outcome = harness.run_session(self.cfg, model="opencode-go/m", worktree=self.wt, prompt="brief",
+                                      scratch=self.scratch, log_path=self.state.root / "s.jsonl", tick=0.2,
+                                      branch="wt/issue-3")
+        self.assertEqual(outcome.rc, 0, (self.state.root / "s.jsonl").read_text())
+        after = subprocess.run(["git", "-C", str(self.cfg.checkout), "rev-parse", "wt/issue-3"], check=True,
+                               capture_output=True, text=True).stdout.strip()
+        self.assertNotEqual(after, before, "the commit landed on the session's branch")
+        self.assertTrue((self.git_dir / "refs" / "heads" / "wt" / "issue-3").is_file())
+        self.assertTrue((self.git_dir / "logs" / "refs" / "heads" / "wt" / "issue-3").is_file())
+        self.assertEqual(harness.ref_write_refused(self.state.root / "s.jsonl", "wt/issue-3"), "")
+
+    def test_111_making_the_folders_widens_nothing_another_branch_ref_is_still_denied(self) -> None:
+        self.pack_refs()
+        harness.write_profile(self.cfg, self.scratch, self.real_home, worktree=self.wt, branch="wt/issue-3")
+        self.assertEqual(self.probe(self.git_dir / "refs" / "heads" / "wt" / "issue-4"), "DENIED")
+        self.assertEqual(self.probe(self.git_dir / "refs" / "heads" / "other"), "DENIED")
+
     def test_everything_else_is_denied_lane_state_git_pointers_refs_homebrew_and_shell_startup(self) -> None:
         from scripts import common
 
@@ -426,6 +467,86 @@ class WriteSandboxTests(HarnessCase):
                 self.assertEqual(done.returncode, 0, (done.stdout + done.stderr)[-1500:])
             if command[1] == "test":
                 self.assertIn("Passed!", done.stdout)
+
+
+class RefRefusalTests(unittest.TestCase):
+    """lunate-lane#111: git's refusal of the session's own branch ref, read from the tool output only."""
+
+    GIT_DIR = "/Users/x/dev/lunate/.git"
+
+    def setUp(self) -> None:
+        self.root = pathlib.Path(__import__("tempfile").mkdtemp(prefix="lane-refusal-"))
+        self.log = self.root / "s.jsonl"
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def write(self, *events) -> None:
+        self.log.write_text("".join(json.dumps(e) + "\n" for e in events))
+
+    @staticmethod
+    def pi_tool(text: str) -> dict:
+        return {"type": "tool_execution_end", "toolName": "bash", "result": {"content": [{"type": "text", "text": text}]}}
+
+    def test_1155s_and_1165s_lines_are_found_in_pi_tool_output(self) -> None:
+        for line in (f"fatal: update_ref failed for ref 'HEAD': cannot lock ref 'HEAD': unable to create directory "
+                     f"for {self.GIT_DIR}/refs/heads/wt/issue-1155",
+                     f"fatal: cannot lock ref 'HEAD': unable to create directory for {self.GIT_DIR}/refs/heads/wt/issue-1155",
+                     f"error: cannot lock ref 'refs/heads/wt/issue-1155': Unable to create "
+                     f"'{self.GIT_DIR}/refs/heads/wt/issue-1155.lock': Operation not permitted",
+                     f"error: unable to append to '{self.GIT_DIR}/logs/refs/heads/wt/issue-1155': Operation not permitted"):
+            with self.subTest(line=line):
+                self.write(self.pi_tool("Ran 7 tests\nOK\n" + line + "\nMerge made by the 'ort' strategy.\n"))
+                self.assertEqual(harness.ref_write_refused(self.log, "wt/issue-1155"), line)
+
+    def test_lunates_tool_results_are_read_too(self) -> None:
+        line = f"fatal: cannot lock ref 'HEAD': unable to create directory for {self.GIT_DIR}/refs/heads/wt/issue-7"
+        self.write({"type": "tool_call_result", "callId": "c1", "output": line + "\n", "isError": True})
+        self.assertEqual(harness.ref_write_refused(self.log, "wt/issue-7"), line)
+
+    def test_other_refs_the_models_own_words_and_a_concurrent_lock_are_not_a_refusal(self) -> None:
+        cases = {
+            "a fetch's remote ref, denied by design": self.pi_tool(
+                f"error: cannot lock ref 'refs/remotes/origin/HEAD': Unable to create "
+                f"'{self.GIT_DIR}/refs/remotes/origin/HEAD.lock': Operation not permitted"),
+            "another card's branch": self.pi_tool(
+                f"fatal: cannot lock ref 'HEAD': unable to create directory for {self.GIT_DIR}/refs/heads/wt/issue-11550"),
+            "a lock held by another git, not the sandbox": self.pi_tool(
+                f"error: cannot lock ref 'refs/heads/wt/issue-1155': Unable to create "
+                f"'{self.GIT_DIR}/refs/heads/wt/issue-1155.lock': File exists."),
+            "the model quoting it": {"type": "message_end", "message": {"content": [{"type": "text", "text":
+                f"git said: cannot lock ref 'HEAD': unable to create directory for {self.GIT_DIR}/refs/heads/wt/issue-1155"}]}},
+            "a streamed partial result": {"type": "tool_execution_update", "partialResult": {"content": [{"type": "text",
+                "text": f"cannot lock ref 'HEAD': unable to create directory for {self.GIT_DIR}/refs/heads/wt/issue-1155"}]}},
+        }
+        for what, e in cases.items():
+            with self.subTest(what):
+                self.write(e)
+                self.assertEqual(harness.ref_write_refused(self.log, "wt/issue-1155"), "")
+
+
+class RefRefusedAccountingTests(unittest.TestCase):
+    """lunate-lane#111: a refused commit hands back what the launch was charged and counts a launch failure."""
+
+    def setUp(self) -> None:
+        self.state = TempState()
+
+    def tearDown(self) -> None:
+        self.state.close()
+
+    def test_the_charge_is_handed_back_and_a_launch_failure_counted(self) -> None:
+        harness.note_attempt(5)
+        harness.note_rework(5, 70)
+        charged = harness.attempts(5)["charged"]
+        harness.note_launched(5)  # the session started
+        self.assertEqual(harness.note_ref_refused(5, charged, f"{harness.REF_REFUSED}: fatal: cannot lock ref"), 1)
+        data = harness.attempts(5)
+        self.assertEqual((data["idle_runs"], data["reworks"], data["died"], data["charged"]), (0, {}, "", {}))
+        self.assertEqual(harness.launch_info(), {5: "lane: sandbox refused git ref write: fatal: cannot lock ref"})
+        harness.note_attempt(5)
+        harness.note_rework(5, 70, review=False)
+        self.assertEqual(harness.note_ref_refused(5, harness.attempts(5)["charged"], harness.REF_REFUSED), 2)
+        self.assertEqual((harness.attempts(5)["fixes"], harness.attempts(5)["idle_runs"]), ({}, 0))
 
 
 class SecretShapeTests(unittest.TestCase):

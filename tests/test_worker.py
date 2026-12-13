@@ -210,6 +210,27 @@ class WorktreeTests(RepoCase):
         self.assertTrue(worker.has_fragments(self.cfg, self.clone))
 
 
+class KeepLooseRefsTests(RepoCase):
+    """lunate-lane#111: the checkout the lane cuts branch worktrees from never packs its refs on gc."""
+
+    def test_preparing_a_worktree_sets_gc_pack_refs_false(self) -> None:
+        worker.prepare_worktree(self.cfg, 3)
+        self.assertEqual(git(self.clone, "config", "--get", "gc.packRefs"), "false")
+
+    def test_an_already_false_setting_is_not_written_again(self) -> None:
+        git(self.clone, "config", "gc.packRefs", "false")
+        real, calls = common.git, []
+
+        def spy(repo, *args, **kw):
+            calls.append(args)
+            return real(repo, *args, **kw)
+
+        with mock.patch.object(common, "git", side_effect=spy):
+            worker.prepare_worktree(self.cfg, 3)
+        self.assertNotIn(("config", "gc.packRefs", "false"), calls, "no write of .git/config when nothing changes")
+        self.assertIn(("config", "--get", "--default", "", "gc.packRefs"), calls)
+
+
 class DriverGitTests(RepoCase):
     """Review of #17, item 3: config a session could have written makes the driver's git run nothing."""
 
@@ -1272,6 +1293,73 @@ class NeedsPersonDriveTests(DriveCase):
         # an acceptance check only a run after the merge can evidence is still the worker's (#1035), never a NEEDS-PERSON
         self.assertNotIn("can only come from a real release", text)
         self.assertIn("never report NEEDS-PERSON for it", text)
+
+
+class RefRefusedDriveTests(DriveCase):
+    """lunate-lane#111: after git's gc packed the checkout's refs (09:11 on 2026-12-13) every worker's commit failed
+    in the sandbox; #1155 and #1165 each spent an idle run and parked on a NEEDS-PERSON about the lane's own setup.
+    A commit the sandbox refused is a launch failure: no idle run, no park for a person, nothing pushed."""
+
+    LINE = ("fatal: cannot lock ref 'HEAD': unable to create directory for /x/lunate/.git/refs/heads/wt/issue-3")
+
+    def refused_session(self):
+        def run(cfg, *, worktree, log_path, **_):
+            (worktree / "fix.cs").write_text("fixed\n")  # the work, left uncommitted
+            log_path.write_text("\n".join(json.dumps(e) for e in (
+                {"type": "tool_execution_end", "toolName": "bash",
+                 "result": {"content": [{"type": "text", "text": "OK\n" + self.LINE + "\n"}]}},
+                {"type": "message_end", "message": {"content": [{"type": "text", "text":
+                    "1. met.\nNEEDS-PERSON: the sandbox forbids creating the parent directory of this branch's ref"}]}},
+            )) + "\n")
+            return harness.Outcome(0, False, 60, False)
+
+        return mock.patch.object(harness, "run_session", side_effect=run)
+
+    def run_once(self) -> int:
+        harness.note_attempt(3)  # the feeder charges the idle run before it starts the worker
+        with self.refused_session():
+            return worker.drive(self.cfg, 3, None)
+
+    def log(self) -> str:
+        return (self.cfg.state / "logs" / "worker-3.log").read_text()
+
+    def test_a_refused_commit_is_a_launch_failure_not_an_idle_run_or_a_park_for_a_person(self) -> None:
+        self.assertEqual(self.run_once(), 1)
+        data = harness.attempts(3)
+        self.assertEqual((data["idle_runs"], data["parked"], data["died"], data["launch_failures"]), (0, False, "", 1))
+        self.assertEqual(harness.launch_info(), {3: f"lane: sandbox refused git ref write: {self.LINE}"})
+        self.assertEqual(self.dispatched, [], "nothing pushed")
+        self.assertEqual(self.comments, [], "nothing posted")
+        self.assertIn("LAUNCH FAILED in the session (1 in a row, cap: 6) — not counted as a run or a rework round, "
+                      "nothing pushed, the worktree is kept: lane: sandbox refused git ref write: fatal: cannot lock "
+                      "ref 'HEAD'", self.log())
+        self.assertTrue((self.cfg.state / "worktrees" / "issue-3" / "fix.cs").exists(), "the work is kept")
+
+    def test_the_digest_says_launch_failing_with_the_lanes_reason(self) -> None:
+        self.run_once()
+        text = digest.compose(self.cfg, [], [], [], REQUIRED,
+                              digest.datetime.datetime.now(digest.datetime.timezone.utc), harness.parked_info(),
+                              died=harness.died_info(), launches=harness.launch_info(), pushes=harness.push_info())
+        self.assertIn("card #3 — launch failing: lane: sandbox refused git ref write", text)
+        self.assertNotIn("worker died", text)
+
+    def test_at_the_launch_cap_the_card_parks_as_launch_failing(self) -> None:
+        for _ in range(harness.cap("launch")):
+            self.run_once()
+        reason = f"lane: sandbox refused git ref write: {self.LINE}"
+        self.assertEqual(harness.parked_info(), {3: ("launch", reason)})
+        self.assertEqual(harness.attempts(3)["idle_runs"], 0)
+        (number, body), = self.comments
+        self.assertEqual(number, 3)
+        self.assertIn("6 launches in a row failed: the sandbox refused the session's commit — launch failing: lane: "
+                      "sandbox refused git ref write", body)
+
+    def test_a_session_that_commits_clears_the_launch_failure(self) -> None:
+        self.run_once()
+        harness.note_attempt(3)
+        with self.fake_session():
+            self.assertEqual(worker.drive(self.cfg, 3, None), 0)
+        self.assertEqual(harness.launch_info(), {})
 
 
 class ReleaseBriefTests(unittest.TestCase):

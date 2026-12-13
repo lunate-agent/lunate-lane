@@ -300,6 +300,16 @@ def git(repo: pathlib.Path, *args: str, timeout: int = 300, env: dict | None = N
     return run(git_argv(repo, *args), error=GitError, timeout=timeout, env=git_env(env)).strip()
 
 
+def keep_loose_refs(repo: pathlib.Path) -> None:
+    """`gc.packRefs=false` on a checkout the lane cuts branch worktrees from (lunate-lane#111): an automatic gc that
+    packs refs removes a folder it empties — `refs/heads/wt/` on 2026-12-13 — and a sandboxed session may write its
+    own ref but not recreate that folder (`harness.ensure_ref_dirs` makes it before every session as well). Set only
+    when it is not already false, since it writes `.git/config`: call it under `checkout_lock`."""
+    current = git(repo, "config", "--get", "--default", "", "gc.packRefs")
+    if current.lower() != "false":
+        git(repo, "config", "gc.packRefs", "false")
+
+
 LANE_BASE = "main"  # the lane's own repository's branch, not the card repository's `base`
 
 

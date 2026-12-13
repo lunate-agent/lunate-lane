@@ -78,6 +78,7 @@ def prepare_worktree(cfg: common.Config, number: int) -> pathlib.Path:
 def _prepare_worktree(cfg: common.Config, number: int) -> pathlib.Path:
     repo, branch = cfg.checkout, f"wt/issue-{number}"
     path = common.state_dir("worktrees") / f"issue-{number}"
+    common.keep_loose_refs(repo)  # a packed refs/heads/wt stops every sandboxed commit (lunate-lane#111)
     # --prune: a branch deleted on GitHub must not survive as a stale origin ref the card then continues from
     # (#798, 2026-11-14: wt/issue-798, deleted after #799 merged on the 12th, came back as the whole merged stack)
     common.git(repo, "fetch", "-q", "--prune", "origin")
@@ -577,7 +578,9 @@ def drive(cfg: common.Config, number: int, rework_pr: int | None) -> int:
     session = dict(cfg=cfg, model=cfg.worker_model, worktree=worktree, scratch=scratch, log_path=session_log,
                    extra_env={"LANE_PR_FILE": str(pr_file)}, on_tick=open_early, branch=f"wt/issue-{number}",
                    on_start=lambda pgid, sid: harness.note_session(number, driver, pgid, sid), harness=use)
-    charged = harness.attempts(number)["charged"]  # what this run cost: handed back if it answers with no change
+    before = harness.attempts(number)
+    charged = before["charged"]  # what this run cost: handed back if it answers with no change
+    launches = before["launch_failures"]  # continued if the sandbox refuses its commit (lunate-lane#111)
     harness.note_launched(number)  # from here a failure is the run's own; before it, the launch's (#1061)
     try:
         outcome = harness.run_session(prompt=text, **session)
@@ -610,7 +613,7 @@ def drive(cfg: common.Config, number: int, rework_pr: int | None) -> int:
                               new_commit=new_commit, spend=spend, rc=outcome.rc, stalled=outcome.stalled,
                               model=cfg.worker_model)
     return finish(cfg, number, worktree, outcome, start_head, session_log, resume, failing,
-                  decision=decision, rework_pr=rework_pr, charged=charged)
+                  decision=decision, rework_pr=rework_pr, charged=charged, launches=launches)
 
 
 def harness_for(cfg: common.Config, number: int, issue: dict, job: str) -> str:
@@ -645,8 +648,15 @@ def person_reason(cfg: common.Config, report: str) -> str | None:
 
 def finish(cfg: common.Config, number: int, worktree: pathlib.Path, outcome: harness.Outcome, start_head: str,
            session_log: pathlib.Path, resume: bool = False, build_failing: list | None = None, *,
-           decision: str = "", rework_pr: int | None = None, charged: dict | None = None) -> int:
+           decision: str = "", rework_pr: int | None = None, charged: dict | None = None, launches: int = 0) -> int:
     job = f"worker-{number}"
+    try:
+        refused = harness.ref_write_refused(session_log, f"wt/issue-{number}")
+    except harness.HarnessError as exc:  # unreadable: the ordinary finish, which reads the log again and says so
+        common.log(job, f"could not check the session for a refused ref write — {exc}")
+        refused = ""
+    if refused:
+        return ref_refused(cfg, number, rework_pr, refused, charged or {}, launches, job)
     if build_failing:  # nothing is pushed; the run counts as idle (its count was taken at launch, never reset here)
         idle, parked_now = harness.note_run(number, False)
         common.log(job, f"not pushed: the build still fails after {BUILD_FIX_ROUNDS} fix round(s) — "
@@ -903,6 +913,22 @@ def push_failed(cfg: common.Config, card: int, rework_pr: int | None, reason: st
     return 1
 
 
+def ref_refused(cfg: common.Config, card: int, rework_pr: int | None, refused: str, charged: dict,
+                launches: int, job: str) -> int:
+    """The sandbox refused the session's commit (lunate-lane#111: a packed `refs/heads/wt/` it may not recreate).
+    The lane's setup failed, not the worker: a launch failure, as one before the session (#1061) — no idle run, no
+    rework round or fix, and a NEEDS-PERSON the worker wrote about it parks nothing. Nothing is pushed; the worktree
+    and whatever the session left in it are kept for the next run. `launches`: the launch failures in a row before
+    this session started (`note_launched` cleared them), continued here; parked as "launch failing" at the cap."""
+    reason = f"{harness.REF_REFUSED}: {refused}"
+    n = harness.note_ref_refused(card, charged, reason, launches)
+    common.log(job, f"LAUNCH FAILED in the session ({n} in a row, cap: {harness.cap('launch')}) — not counted as a "
+                    f"run or a rework round, nothing pushed, the worktree is kept: {reason}")
+    if harness.at_cap("launch", n):
+        park_launch(cfg, card, rework_pr, n, job)
+    return 1
+
+
 def park_launch(cfg: common.Config | None, card: int, rework_pr: int | None, n: int, job: str) -> None:
     """Park a card whose launches failed `n` times in a row (#1061): a parked card frees its WIP slot and its area,
     so one broken setup does not hold up its whole area. The digest reads "launch failing: <reason>"."""
@@ -913,8 +939,9 @@ def park_launch(cfg: common.Config | None, card: int, rework_pr: int | None, n: 
         common.log(job, f"parked after {n} launch failures in a row — launch failing: {reason}")
         if cfg is not None:
             target = rework_pr or rework_pr_of(cfg, card) or card
-            park(cfg, card, target, "launch", detail=f"{n} launches in a row failed before a session started — "
-                                                     f"launch failing: {reason}")
+            when = ("failed: the sandbox refused the session's commit" if reason.startswith(harness.REF_REFUSED)
+                    else "failed before a session started")
+            park(cfg, card, target, "launch", detail=f"{n} launches in a row {when} — launch failing: {reason}")
     except LaneError as exc:
         common.log(job, f"FAILED — the launch-failure park could not be completed: {exc}")
 
