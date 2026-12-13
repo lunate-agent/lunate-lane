@@ -1362,6 +1362,129 @@ class RefRefusedDriveTests(DriveCase):
         self.assertEqual(harness.launch_info(), {})
 
 
+class RefRefusedReworkTests(DriveCase):
+    """lunate-lane#113: #1165's two refused commits were counted as idle runs; a rework's is no rework round
+    either. A refused ref write is a launch failure, reported as `sandbox refused git ref write`."""
+
+    LINE = ("fatal: update_ref failed for ref 'HEAD': cannot lock ref 'HEAD': unable to create directory for "
+            "/x/lunate/.git/refs/heads/wt/issue-3")
+
+    def test_a_refused_rework_is_no_rework_round_and_no_idle_run(self) -> None:
+        worktree = worker.prepare_worktree(self.cfg, 3)
+        harness.note_attempt(3)
+        harness.note_rework(3, 77)
+        before = harness.attempts(3)
+        self.assertEqual((before["idle_runs"], before["reworks"]), (1, {"77": 1}), "charged at launch")
+        harness.note_launched(3)
+        log = self.cfg.state / "s.jsonl"
+        log.write_text(json.dumps({"type": "tool_execution_end", "toolName": "bash",
+                                   "result": {"content": [{"type": "text", "text": self.LINE + "\n"}]}}) + "\n")
+        start = git(worktree, "rev-parse", "HEAD")
+        self.assertEqual(worker.finish(self.cfg, 3, worktree, harness.Outcome(0, False, 60, False), start, log,
+                                       rework_pr=77, charged=before["charged"], launches=0), 1)
+        data = harness.attempts(3)
+        self.assertEqual((data["idle_runs"], data["reworks"], data["fixes"], data["launch_failures"], data["died"]),
+                         (0, {}, {}, 1, ""))
+        (reason,) = harness.launch_info().values()
+        self.assertTrue(f"lane: sandbox refused git ref write: {self.LINE}".startswith(reason), reason)
+        self.assertEqual((self.dispatched, self.comments), ([], []))
+
+
+class DetachedHeadTests(DriveCase):
+    """lunate-lane#113: #1155's session committed `0f657d00` on a detached HEAD above its branch's `15449c32`, and
+    every later launch was refused ("on 'HEAD', not 'wt/issue-1155'"). Work that descends from the branch is
+    fast-forwarded onto it from the host, and the worktree re-attached — never parked with the work stranded."""
+
+    def detached_session(self, *, rewind: bool = False):
+        def run(cfg, *, worktree, log_path, **_):
+            git(worktree, "config", "user.email", "w@example.invalid")
+            git(worktree, "config", "user.name", "w")
+            if rewind:  # off the branch: a commit on a parent of its tip
+                git(worktree, "switch", "-q", "--detach", "HEAD~1")
+            else:
+                git(worktree, "switch", "-q", "--detach")
+            (worktree / "fix.cs").write_text("fixed\n")
+            git(worktree, "add", "fix.cs")
+            git(worktree, "commit", "-q", "-m", "fix on a detached HEAD")
+            log_path.write_text(json.dumps({"type": "message_end", "message": {"content": [
+                {"type": "text", "text": "done: 1. met — fix.cs:1"}]}}) + "\n")
+            return harness.Outcome(0, False, 60, False)
+
+        return mock.patch.object(harness, "run_session", side_effect=run)
+
+    def log(self) -> str:
+        return (self.cfg.state / "logs" / "worker-3.log").read_text()
+
+    def test_commits_on_a_detached_head_that_descend_from_the_branch_are_fast_forwarded_and_pushed(self) -> None:
+        worktree = worker.prepare_worktree(self.cfg, 3)
+        tip = git(self.clone, "rev-parse", "wt/issue-3")
+        harness.note_attempt(3)
+        with self.detached_session():
+            self.assertEqual(worker.drive(self.cfg, 3, None), 0)
+        head = git(worktree, "rev-parse", "HEAD")
+        self.assertNotEqual(head, tip)
+        self.assertEqual(git(self.clone, "rev-parse", "wt/issue-3"), head, "the branch carries the work")
+        self.assertEqual(git(worktree, "rev-parse", "--abbrev-ref", "HEAD"), "wt/issue-3", "re-attached")
+        self.assertEqual(git(worktree, "status", "--porcelain"), "")
+        self.assertEqual(self.dispatched, [True], "pushed and armed like any clean finish")
+        self.assertEqual((harness.attempts(3)["idle_runs"], harness.attempts(3)["parked"]), (0, False))
+        self.assertIn(f"wt/issue-3 fast-forwarded from {tip[:9]} and the worktree re-attached", self.log())
+        self.assertIn("lane: fast-forward", git(self.clone, "reflog", "-1", "--format=%gs", "wt/issue-3"))
+
+    def test_a_refused_ref_write_with_the_work_on_a_detached_head_keeps_the_work_on_the_branch(self) -> None:
+        """#1155 exactly: the commit was refused, the worker detached and committed there."""
+        worktree = worker.prepare_worktree(self.cfg, 3)
+        line = "fatal: cannot lock ref 'HEAD': unable to create directory for /x/.git/refs/heads/wt/issue-3"
+
+        def run(cfg, *, worktree, log_path, **kw):
+            self.detached_session().kwargs["side_effect"](cfg, worktree=worktree, log_path=log_path, **kw)
+            log_path.write_text(json.dumps({"type": "tool_execution_end", "toolName": "bash",
+                                            "result": {"content": [{"type": "text", "text": line}]}}) + "\n")
+            return harness.Outcome(0, False, 60, False)
+
+        harness.note_attempt(3)
+        with mock.patch.object(harness, "run_session", side_effect=run):
+            self.assertEqual(worker.drive(self.cfg, 3, None), 1)
+        self.assertEqual(git(self.clone, "rev-parse", "wt/issue-3"), git(worktree, "rev-parse", "HEAD"))
+        self.assertEqual(git(worktree, "rev-parse", "--abbrev-ref", "HEAD"), "wt/issue-3")
+        self.assertEqual((harness.attempts(3)["launch_failures"], harness.attempts(3)["parked"]), (1, False))
+        self.assertEqual(worker.prepare_worktree(self.cfg, 3), worktree, "the next launch is not refused")
+
+    def test_a_detached_head_that_does_not_descend_is_not_moved(self) -> None:
+        worktree = worker.prepare_worktree(self.cfg, 3)
+        git(worktree, "config", "user.email", "w@example.invalid")
+        git(worktree, "config", "user.name", "w")
+        git(worktree, "commit", "-q", "--allow-empty", "-m", "on the branch")
+        tip = git(self.clone, "rev-parse", "wt/issue-3")
+        harness.note_attempt(3)
+        with self.detached_session(rewind=True):
+            worker.drive(self.cfg, 3, None)
+        self.assertEqual(git(self.clone, "rev-parse", "wt/issue-3"), tip, "fast-forward only")
+        self.assertEqual(git(worktree, "rev-parse", "--abbrev-ref", "HEAD"), "HEAD")
+        self.assertIn(f"which does not descend from wt/issue-3 at {tip[:9]} — not moved", self.log())
+
+    def test_a_worktree_left_detached_by_an_earlier_session_is_reattached_at_launch(self) -> None:
+        worktree = worker.prepare_worktree(self.cfg, 3)
+        git(worktree, "config", "user.email", "w@example.invalid")
+        git(worktree, "config", "user.name", "w")
+        git(worktree, "switch", "-q", "--detach")
+        git(worktree, "commit", "-q", "--allow-empty", "-m", "stranded")
+        head = git(worktree, "rev-parse", "HEAD")
+        self.assertEqual(worker.prepare_worktree(self.cfg, 3), worktree)
+        self.assertEqual(git(self.clone, "rev-parse", "wt/issue-3"), head)
+        self.assertEqual(git(worktree, "rev-parse", "--abbrev-ref", "HEAD"), "wt/issue-3")
+
+    def test_a_detached_head_off_the_branch_is_still_refused_at_launch(self) -> None:
+        worktree = worker.prepare_worktree(self.cfg, 3)
+        git(worktree, "config", "user.email", "w@example.invalid")
+        git(worktree, "config", "user.name", "w")
+        git(worktree, "commit", "-q", "--allow-empty", "-m", "on the branch")
+        git(worktree, "switch", "-q", "--detach", "HEAD~1")
+        with self.assertRaises(worker.WorktreeError) as caught:
+            worker.prepare_worktree(self.cfg, 3)
+        self.assertIn("is on 'HEAD', not 'wt/issue-3'", str(caught.exception))
+
+
 class ReleaseBriefTests(unittest.TestCase):
     """D: a release card may edit CHANGELOG.md and needs no fragment; every other card keeps the rule."""
 

@@ -319,14 +319,14 @@ class WriteSandboxTests(HarnessCase):
 
     COMMIT = 'echo y > f && git add f && git -c user.name=w -c user.email=w@x -c gc.auto=0 commit -qm w'
 
-    def test_111_a_profile_written_before_the_pack_refuses_the_commit_with_gits_words(self) -> None:
-        """The bug itself: the sandbox allows the ref file, not its folder."""
+    def test_111_a_profile_written_before_the_pack_still_lets_the_commit_through(self) -> None:
+        """The bug itself (the sandbox allowed the ref file, not its folder: `cannot lock ref 'HEAD': unable to
+        create directory for .../refs/heads/wt/issue-3`), gone since the profile allows the folder (#113)."""
         self.pack_refs()
         done = subprocess.run(harness.sandboxed(["/bin/sh", "-c", f'cd "{self.wt}" && {self.COMMIT}'], self.sb),
                               capture_output=True, text=True)
-        self.assertNotEqual(done.returncode, 0)
-        self.assertIn("refs/heads/wt/issue-3", done.stderr)
-        self.assertRegex(done.stderr, r"cannot lock ref .*unable to create directory for")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("unable to create directory", done.stderr)
 
     def test_111_after_pack_refs_a_session_still_commits_on_its_branch(self) -> None:
         """lunate-lane#111: refs packed, then a session starts and commits — the harness made the folders again."""
@@ -350,6 +350,60 @@ class WriteSandboxTests(HarnessCase):
         harness.write_profile(self.cfg, self.scratch, self.real_home, worktree=self.wt, branch="wt/issue-3")
         self.assertEqual(self.probe(self.git_dir / "refs" / "heads" / "wt" / "issue-4"), "DENIED")
         self.assertEqual(self.probe(self.git_dir / "refs" / "heads" / "other"), "DENIED")
+
+    def sha(self, ref: str = "wt/issue-3") -> str:
+        return subprocess.run(["git", "-C", str(self.cfg.checkout), "rev-parse", ref], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def bare_profile(self) -> pathlib.Path:
+        """The profile alone, without `write_profile`'s repairs on the host (folders, loose ref)."""
+        path = self.scratch / "bare.sb"
+        path.write_text(harness.sandbox_profile(self.cfg, self.real_home, scratch=self.scratch, worktree=self.wt,
+                                                branch="wt/issue-3"))
+        return path
+
+    def test_113_the_profile_allows_creating_the_refs_leading_folders_and_nothing_in_them(self) -> None:
+        """git mkdir()s a missing ref folder; the sandbox's EPERM is no EEXIST to it. The folder itself is allowed,
+        for the ref and for its log; another card's ref in it is not."""
+        self.pack_refs()
+        profile = self.bare_profile()
+        text = profile.read_text()
+        for folder in (self.git_dir / "refs" / "heads" / "wt", self.git_dir / "logs" / "refs" / "heads" / "wt"):
+            with self.subTest(folder=str(folder)):
+                self.assertIn(f'(literal "{folder.resolve()}")', text)
+                shutil.rmtree(folder, ignore_errors=True)
+                done = subprocess.run(harness.sandboxed(["/bin/mkdir", str(folder)], profile), capture_output=True,
+                                      text=True)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertTrue(folder.is_dir())
+                self.assertEqual(self.probe(folder / "issue-4", profile), "DENIED")
+        self.assertEqual(self.probe(self.git_dir / "refs" / "heads" / "other", profile), "DENIED")
+        self.assertEqual(self.probe(self.git_dir / "refs" / "heads" / "wx" / "issue-3", profile), "DENIED")
+
+    def test_113_a_packed_only_branch_commits_in_the_sandbox_with_no_repair_on_the_host(self) -> None:
+        """#1155, #1165, #1157, #1164: the branch only in `packed-refs`, `refs/heads/wt/` gone — the profile alone
+        lets the session's commit through."""
+        self.pack_refs()
+        before = self.sha()
+        done = subprocess.run(harness.sandboxed(["/bin/sh", "-c", f'cd "{self.wt}" && {self.COMMIT}'],
+                                                self.bare_profile()), capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotEqual(self.sha(), before, "the commit landed on the session's branch")
+        self.assertEqual(self.sha(), subprocess.run(["git", "-C", str(self.wt), "rev-parse", "HEAD"], check=True,
+                                                    capture_output=True, text=True).stdout.strip())
+
+    def test_113_the_branch_is_a_loose_ref_at_its_own_sha_before_the_session_starts(self) -> None:
+        self.pack_refs()
+        before = self.sha()
+        loose = self.git_dir / "refs" / "heads" / "wt" / "issue-3"
+        seen = self.scratch / "seen"  # inside what the session may write
+        self.fake_pi(f'cat "{loose}" > "{seen}"\necho \'{event("looked")}\'\n')
+        outcome = harness.run_session(self.cfg, model="opencode-go/m", worktree=self.wt, prompt="brief",
+                                      scratch=self.scratch, log_path=self.state.root / "s.jsonl", tick=0.2,
+                                      branch="wt/issue-3")
+        self.assertEqual(outcome.rc, 0, (self.state.root / "s.jsonl").read_text())
+        self.assertEqual(seen.read_text(), before + "\n", "the session saw its branch as a loose ref")
+        self.assertEqual(self.sha(), before, "nothing moved")
 
     def test_everything_else_is_denied_lane_state_git_pointers_refs_homebrew_and_shell_startup(self) -> None:
         from scripts import common
@@ -467,6 +521,68 @@ class WriteSandboxTests(HarnessCase):
                 self.assertEqual(done.returncode, 0, (done.stdout + done.stderr)[-1500:])
             if command[1] == "test":
                 self.assertIn("Passed!", done.stdout)
+
+
+class MaterialiseRefTests(unittest.TestCase):
+    """lunate-lane#113: the lane's materialise step writes a packed-only branch as a loose ref, at its SHA."""
+
+    def setUp(self) -> None:
+        import dataclasses
+        from tests.helpers import origin_and_clone
+
+        self.state = TempState()
+        _, self.clone = origin_and_clone(self.state.root / "repos")
+        self.cfg = dataclasses.replace(self.state.cfg, checkout=self.clone)
+        subprocess.run(["git", "-C", str(self.clone), "branch", "-q", "wt/issue-3"], check=True)
+        self.loose = self.clone / ".git" / "refs" / "heads" / "wt" / "issue-3"
+        self.sha = subprocess.run(["git", "-C", str(self.clone), "rev-parse", "wt/issue-3"], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+
+    def tearDown(self) -> None:
+        self.state.close()
+
+    def pack(self) -> None:
+        subprocess.run(["git", "-C", str(self.clone), "pack-refs", "--all"], check=True)
+        self.assertFalse(self.loose.exists())
+        self.assertIn(f"{self.sha} refs/heads/wt/issue-3", (self.clone / ".git" / "packed-refs").read_text())
+
+    def test_a_packed_only_branch_gets_its_loose_ref_file_at_its_current_sha(self) -> None:
+        self.pack()
+        harness.ensure_ref_dirs(self.cfg, "wt/issue-3")
+        self.assertEqual(harness.materialise_ref(self.cfg, "wt/issue-3"), self.sha)
+        self.assertEqual(self.loose.read_text(), self.sha + "\n")
+        self.assertFalse(self.loose.with_name("issue-3.lock").exists())
+        for ref in ("wt/issue-3", "refs/heads/wt/issue-3"):
+            self.assertEqual(subprocess.run(["git", "-C", str(self.clone), "rev-parse", ref], check=True,
+                                            capture_output=True, text=True).stdout.strip(), self.sha)
+
+    def test_write_profile_materialises_it_even_with_the_folder_gone(self) -> None:
+        self.pack()
+        self.assertFalse(self.loose.parent.exists(), "pack-refs removed refs/heads/wt")
+        scratch = self.state.root / "scratch"
+        scratch.mkdir()
+        harness.write_profile(self.cfg, scratch, worktree=self.state.root / "wt", branch="wt/issue-3")
+        self.assertEqual(self.loose.read_text(), self.sha + "\n")
+
+    def test_a_loose_ref_is_left_as_it_is(self) -> None:
+        before = self.loose.stat()
+        self.assertEqual(harness.materialise_ref(self.cfg, "wt/issue-3"), "")
+        self.assertEqual((self.loose.stat().st_ino, self.loose.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+
+    def test_no_branch_writes_nothing(self) -> None:
+        self.assertEqual(harness.materialise_ref(self.cfg, "wt/issue-9"), "")
+        self.assertFalse((self.loose.parent / "issue-9").exists())
+
+    def test_a_lock_another_git_holds_is_a_named_refusal_and_nothing_is_written(self) -> None:
+        self.pack()
+        harness.ensure_ref_dirs(self.cfg, "wt/issue-3")
+        lock = self.loose.with_name("issue-3.lock")
+        lock.write_text("held\n")
+        with self.assertRaises(harness.HarnessError) as caught:
+            harness.materialise_ref(self.cfg, "wt/issue-3")
+        self.assertIn("issue-3.lock", str(caught.exception))
+        self.assertFalse(self.loose.exists())
+        self.assertEqual(lock.read_text(), "held\n", "another git's lock is not touched")
 
 
 class RefRefusalTests(unittest.TestCase):
