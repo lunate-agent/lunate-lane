@@ -1121,13 +1121,17 @@ def needs_enqueue(p: Pull, required: frozenset, reviewer: str) -> bool:
             and verdict(p, reviewer) == "APPROVED")
 
 
-def stuck_reason(p: Pull, required: frozenset, reviewer: str, reran: frozenset = frozenset()) -> str | None:
+def stuck_reason(p: Pull, required: frozenset, reviewer: str, reran: frozenset = frozenset(),
+                 reworked: frozenset = frozenset()) -> str | None:
     """Why an open, ready pull request is stuck and goes back to a worker (#8), or None.
 
     Red on a required check; CONFLICTING with the base (a `queue conflict` when the queue removed this head); or
     approved, removed from the merge queue at this head, and its merge_group run failed for real (a failing step:
     `queue failure: <job>`). An infra ejection is not stuck: the feeder re-enqueues it. A draft is unfinished work,
-    not stuck; UNKNOWN mergeability is not a conflict.
+    not stuck; UNKNOWN mergeability is not a conflict. A queue failure whose removal was reworked once already —
+    `reworked`: (pull request, head, removal time), `harness.ejection_reworks` — is not stuck again (lunate-lane#115:
+    #1170 went back to a worker twice for one `tree-checks` removal of `378deecda`); the worker's own brief passes
+    none, so it still names the failure.
     """
     if p.state != "OPEN" or p.draft:
         return None
@@ -1142,6 +1146,8 @@ def stuck_reason(p: Pull, required: frozenset, reviewer: str, reran: frozenset =
     if p.disarmed_by or p.dequeued_by:
         return None  # a person turned auto-merge off or dequeued it: their decision, not a rework (the digest says who)
     if p.ejection is not None and p.ejection.kind == "real" and verdict(p, reviewer) == "APPROVED":
+        if (p.number, p.head, p.ejection.at) in reworked:
+            return None  # reworked once for this removal of this head; the feeder notes it (`cards.plan`)
         return QUEUE_FAILURE + p.ejection.job
     return None  # an infra ejection is re-enqueued by the feeder; one still being read is left for the next tick
 

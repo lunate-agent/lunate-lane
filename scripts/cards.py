@@ -36,7 +36,7 @@ import json
 import pathlib
 
 from scripts.common import ConfigError
-from scripts.github import (SAME_BLOCKER_ROUNDS, Card, Pull, needs_person, ready_without_worker,
+from scripts.github import (QUEUE_FAILURE, SAME_BLOCKER_ROUNDS, Card, Pull, needs_person, ready_without_worker,
                             review_due_after_dismissal, same_blocker, stuck_reason, verdict, waits_line)
 
 ORPHANED = "orphaned draft"
@@ -51,6 +51,7 @@ class Launch:
     rework_pr: int | None
     areas: frozenset
     reason: str = ""  # why a rework: changes requested, why the pull request is stuck, or an orphaned draft
+    ejection: tuple = ()  # a queue failure's (head, removal time): recorded when it starts (lunate-lane#115)
 
     @property
     def person(self) -> str | None:
@@ -101,7 +102,7 @@ def order(cards: list[Card], pins: tuple, bug_label: str) -> list[Card]:
 
 
 def rework_reason(p: Pull, reviewer_app: str, required: frozenset = frozenset(),
-                  reran: frozenset = frozenset()) -> str | None:
+                  reran: frozenset = frozenset(), reworked: frozenset = frozenset()) -> str | None:
     """Why this pull request goes back to a worker: the reviewer's request for changes on the current head (a
     push since then clears it), a stuck pull request — red, conflicting, or out of the queue (#8) — or a draft
     nobody is working on (the caller leaves out running and parked cards). A request for changes that says
@@ -124,12 +125,12 @@ def rework_reason(p: Pull, reviewer_app: str, required: frozenset = frozenset(),
         # its verdict was withdrawn and nothing was pushed since: a review is next, not a worker (#1089: three reworks
         # with nothing to change parked it as idle). A conflict or a red check is still a worker's; a draft is marked
         # ready by the feeder (`ready_for_review`), never relaunched as orphaned.
-        return stuck_reason(p, required, reviewer_app, reran)
+        return stuck_reason(p, required, reviewer_app, reran, reworked)
     if p.state == "OPEN" and p.decided_after and not p.decision_answered:
         # approved and green or not: the card's newest Decision comes first — unless the worker answered it with no
         # code change (lunate-lane#104): then a review is next, and the Decision still keeps it out of the queue
         return DECIDED + p.decided_after
-    stuck = stuck_reason(p, required, reviewer_app, reran)
+    stuck = stuck_reason(p, required, reviewer_app, reran, reworked)
     if stuck:
         return stuck
     if p.state == "OPEN" and p.draft:
@@ -144,7 +145,8 @@ def needs_rework(p: Pull, reviewer_app: str, required: frozenset = frozenset()) 
 
 def plan(*, cards: list[Card], open_pulls: list[Pull], worker_pulls: list[Pull], running: dict,
          rules: Rules, pins: tuple = (), parked: frozenset = frozenset(),
-         required: frozenset = frozenset(), reran: frozenset = frozenset()) -> tuple[list[Launch], list[str]]:
+         required: frozenset = frozenset(), reran: frozenset = frozenset(),
+         reworked: frozenset = frozenset()) -> tuple[list[Launch], list[str]]:
     """What to start this tick: reworks first, then new cards while there is room. Returns (launches, notes).
 
     `open_pulls` is every open pull request (any author): a card one of them carries or closes is never started.
@@ -153,7 +155,7 @@ def plan(*, cards: list[Card], open_pulls: list[Pull], worker_pulls: list[Pull],
     does not count toward WIP. Its open pull request still holds its areas — a card started beside it writes the
     same specs, and the conflict waits for whoever unparks it — except against a card the parked card waits on
     (blocked-by) or a pinned card: otherwise a parked card waiting on another card of its own area would hold
-    that card back for good.
+    that card back for good. `reworked`: the queue removals already reworked once (`github.stuck_reason`).
     """
     by_number = {card.number: card for card in cards}
 
@@ -182,7 +184,13 @@ def plan(*, cards: list[Card], open_pulls: list[Pull], worker_pulls: list[Pull],
                     for p in worker_pulls if p.state == "OPEN" and p.card in parked and p.card not in running]
     taken = {n for p in open_pulls for n in (p.card, *p.cards) if n is not None} | set(running)
 
-    reasons = {p.number: rework_reason(p, rules.reviewer_app, required, reran) for p in worker_pulls}
+    reasons = {p.number: rework_reason(p, rules.reviewer_app, required, reran, reworked) for p in worker_pulls}
+    for p in worker_pulls:  # lunate-lane#115: one rework per queue removal of a head
+        if p.state == "OPEN" and reasons[p.number] is None and p.card not in running and p.card not in parked \
+                and p.ejection is not None and (p.number, p.head, p.ejection.at) in reworked \
+                and (stuck_reason(p, required, rules.reviewer_app, reran) or "").startswith(QUEUE_FAILURE):
+            notes.append(f"#{p.number}: its {stuck_reason(p, required, rules.reviewer_app, reran)} at {p.head[:8]} "
+                         f"(removed {p.ejection.at}) was reworked once already — not again, left for a person")
     for p in worker_pulls:
         if p.state != "OPEN" or reasons[p.number] is not None or p.card in parked:
             continue
@@ -200,7 +208,9 @@ def plan(*, cards: list[Card], open_pulls: list[Pull], worker_pulls: list[Pull],
         if p.card in umbrellas and reasons[p.number] and p.card not in parked:
             notes.append(f"#{p.number} needs rework ({reasons[p.number]}) but card #{p.card} is an umbrella — "
                          "never reworked, left for a person")
-    launches = [Launch(p.card, p.number, pull_areas(p), reasons[p.number])
+    launches = [Launch(p.card, p.number, pull_areas(p), reasons[p.number],
+                       (p.head, p.ejection.at) if p.ejection is not None
+                       and reasons[p.number].startswith(QUEUE_FAILURE) else ())
                 for p in sorted(worker_pulls, key=lambda p: p.number)
                 if p.card is not None and p.card not in running and p.card not in parked
                 and p.card not in umbrellas and reasons[p.number]]

@@ -166,6 +166,65 @@ class FinishedCardTests(unittest.TestCase):
         self.assertTrue((self.cfg.state / "scratch" / "issue-1113").exists())
         self.assertIn(f"survived SIGKILL: pid {proc.pid}", cleanup.read_held()[1113])
 
+    def outside_tree(self):
+        """A folder outside the scratch root with modes clean-up must leave as they are; put back for TempState."""
+        outside = self.state.root / "elsewhere" / "kept"
+        outside.mkdir(parents=True)
+        (outside / "secret.txt").write_text("x\n")
+        os.chmod(outside / "secret.txt", 0o400)
+        os.chmod(outside, 0o500)
+        self.addCleanup(os.chmod, outside, 0o700)
+        return outside
+
+    def test_1164s_shape_a_scratch_folder_a_test_left_unreadable_is_still_removed(self) -> None:
+        """13 Dec 14:31: the clean-up of card #1164 failed with Errno 13 on scratch/issue-1164/enumcheck-dir2/
+        packages, a folder a session's test left at mode 000. Everything inside the scratch directory is made u+rwx
+        before rmtree — and nothing outside it: links a session left there to elsewhere are not followed."""
+        path = self.card(1164)
+        scratch = self.cfg.state / "scratch" / "issue-1164"
+        packages = scratch / "enumcheck-dir2" / "packages"
+        (packages / "deep").mkdir(parents=True)
+        (packages / "deep" / "pkg.json").write_text("{}\n")
+        (scratch / "locked.txt").write_text("x\n")
+        outside = self.outside_tree()
+        (scratch / "to-dir").symlink_to(outside, target_is_directory=True)
+        (scratch / "enumcheck-dir2" / "to-file").symlink_to(outside / "secret.txt")
+        os.chmod(scratch / "locked.txt", 0o000)
+        os.chmod(packages / "deep", 0o000)
+        os.chmod(packages, 0o000)
+        os.chmod(scratch / "enumcheck-dir2", 0o500)
+        self.addCleanup(lambda: scratch.exists() and subprocess.run(["chmod", "-R", "u+rwx", str(scratch)]))
+        roots = {p: os.stat(p).st_mode for p in (self.cfg.state, self.cfg.state / "scratch")}
+        with self.assertRaises(PermissionError):
+            shutil.rmtree(scratch)  # what failed before: rmtree alone cannot empty a folder it cannot list
+        self.states = {1164: [(1190, "MERGED")]}
+        cleanup.tidy(self.cfg, "feed", [], {})
+        self.assertFalse(scratch.exists())
+        self.assertFalse(path.exists())
+        self.assertIn("card #1164 is done", self.log())
+        self.assertEqual(os.stat(outside).st_mode & 0o777, 0o500, "a linked folder outside scratch keeps its mode")
+        self.assertEqual(os.stat(outside / "secret.txt").st_mode & 0o777, 0o400, "so does a linked file")
+        self.assertEqual((outside / "secret.txt").read_text(), "x\n")
+        self.assertEqual({p: os.stat(p).st_mode for p in roots}, roots, "the scratch root and state are not touched")
+
+    def test_a_scratch_directory_that_is_a_symlink_is_refused_and_its_target_left_alone(self) -> None:
+        outside = self.outside_tree()
+        os.chmod(outside, 0o000)
+        link = self.cfg.state / "scratch" / "issue-1165"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(common.StateError):
+            cleanup._rmtree(link, writable=True)
+        self.assertEqual(os.stat(outside).st_mode & 0o777, 0o000)
+        self.assertTrue(link.is_symlink())
+
+    def test_writable_removal_is_only_for_folders_inside_the_scratch_root(self) -> None:
+        worktree_side = self.cfg.state / "worktrees" / "issue-1166"
+        worktree_side.mkdir(parents=True)
+        with self.assertRaises(common.StateError):
+            cleanup._rmtree(worktree_side, writable=True)
+        self.assertTrue(worktree_side.exists())
+
     def test_lsof_s_deleted_marker_still_matches_the_path(self) -> None:
         """Where lsof marks a removed working directory "<path> (deleted)" (Linux), the path still counts; a
         deleted directory elsewhere does not."""

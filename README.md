@@ -56,7 +56,12 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
      event's `beforeCommit` is the queue's merge-group commit, never the head; one from before the last push is
      history; a removal by a person, like a person turning auto-merge off, is their decision): `CONFLICTING` is a
      rework as **queue conflict** (merge origin/main, resolve, no rebase or force-push); a job with a failing step
-     is a rework as **queue failure: <job>**, with that job's link and log tail in the brief; anything else — jobs
+     is a rework as **queue failure: <job>**, with that job's link and log tail in the brief — once per removal of
+     a head (lunate-lane#115: `<state>/ejection-reworks/<pr>.json` keys it by head and removal time; a rework that
+     ran and left the head where it was is not repeated, and the feeder notes "reworked once already — not again,
+     left for a person"; one that delivered nothing through the lane's fault — a launch failure, a refused ref
+     write, a failed push, a death or a driver that vanished — hands it back, and the next tick reworks it again;
+     a new removal or a new head is a new event); anything else — jobs
      cancelled or timed out with no failing step (a macOS shard "not acquired by Runner", 0 steps), no failed job,
      no run, or a `merge_conflict` removal of a pull request GitHub reads MERGEABLE again (the conflict was with
      an entry ahead of it that left) — is **infra**: the feeder enqueues it again, at most twice per head
@@ -262,7 +267,9 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
      a card's, a review's, a Lunate build's — every process whose working directory is inside it (a dev server, a
      .NET test host a session left) is stopped: SIGTERM, then SIGKILL; for a card, its scratch directory too, and a
      working directory deleted under its process still counts (#1111's overlay server, working in
-     `scratch/issue-1111/ovl/work`, outlived its card). One that survives, or a process list `lsof`
+     `scratch/issue-1111/ovl/work`, outlived its card). A scratch directory is made `u+rwx` throughout before
+     it is removed — inside it only: no symlink in it is followed or changed — so a folder a session's test left
+     unreadable no longer stops the clean-up (`scratch/issue-1164/enumcheck-dir2/packages`, Errno 13, 13 Dec). One that survives, or a process list `lsof`
      cannot read, keeps that worktree — named in the log and under "Kept by cleanup" (a review's keeps its record,
      and is tried again next tick) — while the rest of the tick goes on: other cards are still tidied, launched and
      reviewed, the release step still runs. Only that clean-up step fails, by name, at the end. A card that fails the check

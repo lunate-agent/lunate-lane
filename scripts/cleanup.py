@@ -120,17 +120,50 @@ def _remove_card(cfg: common.Config, card: int) -> list[str]:
         common.git(cfg.checkout, "update-ref", "-d", branch, tip)
         removed.append(f"branch wt/issue-{card}")
     if scratch.exists() or scratch.is_symlink():
-        _rmtree(scratch)
+        _rmtree(scratch, writable=True)
         removed.append(f"scratch {scratch}")
     return removed
 
 
-def _rmtree(path: pathlib.Path) -> None:
-    common.inside_state(path)
+def _rmtree(path: pathlib.Path, writable: bool = False) -> None:
+    """Remove `path`. With `writable` (a scratch directory only) everything in it is given u+rwx first: a test a
+    session ran can leave a folder it cannot list or empty (scratch/issue-1164/enumcheck-dir2/packages, mode 000,
+    stopped the clean-up of 13 Dec with Errno 13)."""
+    common.inside_state(path, "scratch" if writable else "")
     try:
+        if writable and path.is_dir() and not path.is_symlink():
+            make_writable(path)
         shutil.rmtree(path)
     except OSError as exc:
         raise StateError(f"{path} could not be removed: {exc}") from exc
+
+
+def make_writable(folder: pathlib.Path) -> None:
+    """chmod -R u+rwx inside `folder` — never outside it: no symlink is followed or changed (chmod with
+    follow_symlinks=False, every directory opened by its descriptor with O_NOFOLLOW), so a link a session left in
+    scratch to somewhere else leaves that place as it was."""
+    os.chmod(folder, os.lstat(folder).st_mode | 0o700, follow_symlinks=False)
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _make_writable_at(fd)
+    finally:
+        os.close(fd)
+
+
+def _make_writable_at(fd: int) -> None:
+    with os.scandir(fd) as entries:
+        children = [(e.name, e.is_dir(follow_symlinks=False), e.is_file(follow_symlinks=False)) for e in entries]
+    for name, is_dir, is_file in children:
+        if not (is_dir or is_file):
+            continue  # a symlink, socket or fifo: its own mode does not stop rmtree, and a link is never followed
+        mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+        os.chmod(name, mode | 0o700, dir_fd=fd, follow_symlinks=False)
+        if is_dir:
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            try:
+                _make_writable_at(child)
+            finally:
+                os.close(child)
 
 
 def rotate_logs(limit: int = LOG_LIMIT, keep: int = LOG_KEEP) -> list[str]:
@@ -247,6 +280,9 @@ def _after_cards(cfg: common.Config, job: str, open_pulls, held: dict, dry_run: 
     pruned_requeues = harness.prune_requeues(p.number for p in open_pulls)
     if pruned_requeues:
         common.log(job, f"pruned {pruned_requeues} requeue record(s) of pull requests no longer open")
+    pruned_ejections = harness.prune_ejection_reworks(p.number for p in open_pulls)
+    if pruned_ejections:
+        common.log(job, f"pruned {pruned_ejections} ejection rework record(s) of pull requests no longer open")
     for name in rotate_logs():
         common.log(job, f"rotated {name}")
     pruned = prune_sessions()

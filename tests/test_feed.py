@@ -1,6 +1,7 @@
 """The feeder tick end to end, with GitHub and the worker launch replaced. No network, no worker started."""
 
 import io
+import os
 import pathlib
 import sys
 import unittest
@@ -12,6 +13,7 @@ from scripts.common import GhError, StateError  # noqa: E402
 from tests.helpers import REQUIRED, TempState, card, pull, review  # noqa: E402
 
 REAL_CLOSED_CARD = github.closed_card  # captured before any test patches it
+REAL_RUNNING_WORKERS = harness.running_workers
 
 
 class FeedTests(unittest.TestCase):
@@ -739,6 +741,127 @@ class QueueEjectionFeedTests(unittest.TestCase):
         self.assertEqual([(l.rework_pr, l.reason) for l in self.started],
                          [(815, "queue failure: verify (macos-latest, 2/4)")])
         self.assertEqual(harness.queue_events(0), ["rework #815 (queue failure: verify (macos-latest, 2/4))"])
+
+    # lunate-lane#115: #1170 (card #1157) went back to a worker at 09:10 and again at 12:40 for the one `tree-checks`
+    # removal of 378deecda; the first run had delivered nothing (its ref write was refused, lunate-lane#113)
+    AT_1170 = "2026-12-13T08:58:41Z"
+    FAILURE_1170 = "queue failure: verify (macos-latest, 2/4)"
+
+    def test_115_a_queue_failure_is_reworked_once_per_removal_of_its_head(self) -> None:
+        self.ejected(1170, "real", self.AT_1170, head="378deecda")
+        self.tick()
+        self.assertEqual([(l.rework_pr, l.reason) for l in self.started], [(1170, self.FAILURE_1170)])
+        self.assertEqual(harness.ejection_reworks(), {(1170, "378deecda", self.AT_1170)})
+        self.tick()  # the run ended, the head did not move, the same removal stands
+        self.tick(dry_run=True)
+        self.assertEqual(len(self.started), 1, "not again for the same removal of the same head")
+        self.assertIn(f"#1170: its {self.FAILURE_1170} at 378deecd (removed {self.AT_1170}) was reworked once already "
+                      "— not again, left for a person", self.log())
+        self.assertEqual(harness.queue_events(0), [f"rework #1170 ({self.FAILURE_1170})"])
+
+    def test_115_a_new_removal_of_the_same_head_is_reworked_again(self) -> None:
+        self.ejected(1170, "real", self.AT_1170, head="378deecda")
+        self.tick()
+        self.ejected(1170, "real", "2026-12-13T11:30:00Z", head="378deecda")
+        self.tick()
+        self.assertEqual([l.rework_pr for l in self.started], [1170, 1170])
+
+    def test_115_after_a_rework_pushed_a_new_head_the_old_removal_triggers_nothing(self) -> None:
+        """#1170's 12:52 push of 04de35010: the removal at 08:58 predates the head's commit, so it is history."""
+        removal = {"queueRemoval": {"nodes": [{"createdAt": self.AT_1170, "reason": "failed_checks",
+                                               "actor": {"__typename": "Bot", "login": "github-merge-queue"}}]}}
+        self.assertEqual(github._queue_removal(removal, {"committedDate": "2026-12-13T08:31:00Z"})["at"], self.AT_1170)
+        self.assertEqual(github._queue_removal(removal, {"committedDate": "2026-12-13T12:52:00Z"}),
+                         {"reason": "", "at": "", "person": ""})
+        self.ejected(1170, "real", self.AT_1170, head="378deecda")
+        self.tick()
+        github.pull.return_value = pull(1170, 3, head="04de35010", node_id="PR_1170",
+                                        reviews=[review("APPROVED", commit="04de35010")])
+        from scripts import open_pr
+
+        with mock.patch.object(open_pr, "enqueue", return_value={"state": "QUEUED", "position": 1}) as enqueue:
+            self.tick()
+        self.assertEqual(len(self.started), 1, "no rework for the old removal")
+        enqueue.assert_called_once_with(1170, "PR_1170", "04de35010")
+
+    def test_115_a_run_that_delivered_nothing_through_the_lanes_fault_hands_the_removal_back(self) -> None:
+        from scripts import common, dispatch_card, worker
+
+        def launch_failure():
+            harness.note_launch_failure(3, "the worktree is held by another")
+
+        def ref_refused():
+            charged = harness.attempts(3)["charged"]
+            harness.note_launched(3)
+            harness.note_ref_refused(3, charged, f"{harness.REF_REFUSED}: fatal: cannot lock ref 'HEAD'")
+
+        def push_failed():
+            harness.note_launched(3)
+            worker.push_failed(self.state.cfg, 3, 1170, "the push mirror could not be updated", True, False,
+                               "worker-3")
+
+        def died():
+            def dies(cfg, number, rework_pr):
+                harness.note_launched(number)
+                raise common.LaneError("the brief could not be written")
+
+            with mock.patch.object(harness, "live_pid", return_value=99999999), \
+                    mock.patch.object(os, "getpid", return_value=99999999), \
+                    mock.patch.object(dispatch_card, "card", return_value={"labels": []}), \
+                    mock.patch.object(worker, "drive", side_effect=dies), \
+                    mock.patch.object(harness, "clear_worker"), \
+                    mock.patch.object(sys, "argv", ["worker.py", "--issue", "3", "--rework", "1170"]):
+                self.assertEqual(worker.main(), 1)
+
+        def stopped():  # SIGTERM: exit_on_signals turns it into SystemExit
+            def killed(cfg, number, rework_pr):
+                harness.note_launched(number)
+                raise SystemExit(143)
+
+            with mock.patch.object(harness, "live_pid", return_value=99999999), \
+                    mock.patch.object(os, "getpid", return_value=99999999), \
+                    mock.patch.object(worker, "drive", side_effect=killed), \
+                    mock.patch.object(harness, "exit_on_signals"), \
+                    mock.patch.object(harness, "clear_worker"), \
+                    mock.patch.object(sys, "argv", ["worker.py", "--issue", "3", "--rework", "1170"]), \
+                    self.assertRaises(SystemExit):
+                worker.main()
+
+        def vanished():  # killed outright: the feeder finds its record with a dead pid
+            harness.record_worker(3, 99999999, frozenset(), 1170)
+            with mock.patch.object(harness, "reap_session"):
+                harness.running_workers.side_effect = None
+                self.assertEqual(REAL_RUNNING_WORKERS(), {})
+
+        for what, end in (("launch failure", launch_failure), ("refused ref write", ref_refused),
+                          ("failed push", push_failed), ("death", died), ("signal", stopped),
+                          ("vanished driver", vanished)):
+            with self.subTest(what):
+                for path in [*(self.state.cfg.state / "ejection-reworks").glob("*.json"),
+                             *(self.state.cfg.state / "attempts").glob("*.json")]:
+                    path.unlink()  # each case from a fresh card: idle runs would park it by the third
+                self.started.clear()
+                self.ejected(1170, "real", self.AT_1170, head="378deecda")
+                self.tick()
+                self.assertEqual(len(self.started), 1)
+                end()
+                self.assertEqual(harness.ejection_reworks(), frozenset(), "handed back")
+                self.tick()
+                self.assertEqual(len(self.started), 2, "the same removal is reworked again")
+
+    def test_115_the_workers_own_brief_still_names_the_failure_while_the_record_is_held(self) -> None:
+        self.ejected(1170, "real", self.AT_1170, head="378deecda")
+        self.tick()
+        p = github.pull.return_value
+        self.assertEqual(github.stuck_reason(p, REQUIRED, "lunate-reviewer[bot]", harness.reran()), self.FAILURE_1170)
+        self.assertIsNone(github.stuck_reason(p, REQUIRED, "lunate-reviewer[bot]", harness.reran(),
+                                              harness.ejection_reworks()))
+
+    def test_115_records_of_closed_pull_requests_are_pruned(self) -> None:
+        harness.note_ejection_rework(3, 1170, "378deecda", self.AT_1170)
+        harness.note_ejection_rework(4, 1171, "dc80b5bf", self.AT_1170)
+        self.assertEqual(harness.prune_ejection_reworks([1171]), 1)
+        self.assertEqual(harness.ejection_reworks(), {(1171, "dc80b5bf", self.AT_1170)})
 
     def test_not_re_enqueued_while_its_card_runs_or_is_parked_or_a_person_took_it_out_or_still_pending(self) -> None:
         from scripts import open_pr
