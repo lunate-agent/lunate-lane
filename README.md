@@ -263,7 +263,9 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
      a card's, a review's, a Lunate build's — every process whose working directory is inside it (a dev server, a
      .NET test host a session left) is stopped: SIGTERM, then SIGKILL; for a card, its scratch directory too, and a
      working directory deleted under its process still counts (#1111's overlay server, working in
-     `scratch/issue-1111/ovl/work`, outlived its card). One that survives, or a process list `lsof`
+     `scratch/issue-1111/ovl/work`, outlived its card). A scratch directory is made `u+rwx` throughout before
+     it is removed — inside it only: no symlink in it is followed or changed — so a folder a session's test left
+     unreadable no longer stops the clean-up (`scratch/issue-1164/enumcheck-dir2/packages`, Errno 13, 13 Dec). One that survives, or a process list `lsof`
      cannot read, keeps that worktree — named in the log and under "Kept by cleanup" (a review's keeps its record,
      and is tried again next tick) — while the rest of the tick goes on: other cards are still tidied, launched and
      reviewed, the release step still runs. Only that clean-up step fails, by name, at the end. A card that fails the check
