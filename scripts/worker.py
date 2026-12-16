@@ -401,11 +401,18 @@ def brief(cfg: common.Config, issue: dict, worktree: pathlib.Path, pr: int | Non
 # --- the build before every push: a branch whose projects do not compile is never pushed (#856: CS0103 in a new
 # test file, pushed because the worker built only the project it changed, not the test project) ---
 
-NOT_COMPILE_ERRORS = frozenset({"NETSDK1004", "NETSDK1005", "NU1301"})  # no restore output, no feed: could not run
+# the build could not run, whatever file the line names: no restore output, no feed, no SDK (MSBuild's resolver,
+# global.json's version not installed, a target the SDK does not know) — the lane's, never a compile error
+CANNOT_RUN_CODES = frozenset({"NETSDK1004", "NETSDK1005", "NU1301", "MSB4236", "NETSDK1141", "NETSDK1045"})
 BUILD_FIX_ROUNDS = 2  # how often the same session gets its compile errors back before the run ends unpushed
 BUILD_TIMEOUT = 300
 BUILD_ERROR = re.compile(r"^\s*(?:/.*?/)?(?P<where>[^\s(:]+\.(?:cs|csproj|props|targets|fs|vb)(?:\([0-9,]+\))?)"
                          r"\s*:\s*error\s+(?P<code>[A-Z]+[0-9]+)\s*:\s*(?P<what>.*?)(?:\s+\[[^\]]*\])?\s*$")
+
+
+class BuildCannotRun(LaneError):
+    """The build gate could not build at all (lunate-lane#118): no SDK, a failed restore, a timeout. The lane's
+    setup failed, not the worker — the run ends as a launch failure, and nothing is pushed."""
 
 
 def touched_projects(cfg: common.Config, worktree: pathlib.Path) -> list[str]:
@@ -435,7 +442,7 @@ def _run_build(cfg: common.Config, worktree: pathlib.Path, scratch: pathlib.Path
     environment (its HOME kept, never reseeded: a session may be running), without the model credential — a build
     runs the branch's own MSBuild code. No restore: the session restored already, and a restore started by the
     lane hung for 5 minutes in the sandbox (#856's round 3, 14:49–15:05); a project never restored answers
-    NETSDK1004, which is not a compile error."""
+    NETSDK1004, which is no compile error but a build that could not run (lunate-lane#118)."""
     env = harness.session_env(cfg, scratch, fresh_home=False)
     env.pop(cfg.harness["credential_env"], None)
     command = harness.sandboxed(["dotnet", "build", project, "-c", "Release", "--no-restore", "-nodeReuse:false",
@@ -453,9 +460,9 @@ def _run_build(cfg: common.Config, worktree: pathlib.Path, scratch: pathlib.Path
 
 def build_errors(cfg: common.Config, worktree: pathlib.Path, scratch: pathlib.Path, job: str = "") -> list[str]:
     """Build every touched project; the compile errors, one line each (`file(line,col): error CS0103: …`, the path
-    relative to the worktree), or [] when everything builds. Only compile errors block a push. A build that fails
-    with no error line — it could not run: a timeout, a restore that never finished — is logged under `job` and
-    does not block: CI still builds it, and a lane that cannot build must not stop pushing altogether."""
+    relative to the worktree), or [] when everything builds. A build that fails with no compile error — it could
+    not run: no SDK, a restore that failed or never finished, a timeout — raises BuildCannotRun: never a push
+    (lunate-lane#118: with global.json's SDK missing, #1190–#1194 went out with no local build)."""
     if not cfg.harness.get("build_gate", False):  # off until the sandboxed build stops hanging (lane.json)
         return []
     errors: list = []
@@ -463,16 +470,19 @@ def build_errors(cfg: common.Config, worktree: pathlib.Path, scratch: pathlib.Pa
         rc, output = _run_build(cfg, worktree, scratch, project)
         if rc == 0:
             continue
-        lines = []
+        lines, cannot = [], []
         for raw in output.splitlines():
             match = BUILD_ERROR.match(raw.replace(str(worktree) + "/", ""))
-            if match and match["code"] not in NOT_COMPILE_ERRORS:
+            if match and match["code"] in CANNOT_RUN_CODES:
+                cannot.append(f"error {match['code']}: {match['what']}")
+            elif match:
                 lines.append(f"{match['where']}: error {match['code']}: {match['what']}")
-        if not lines:
-            tail = " | ".join([line for line in output.strip().splitlines() if line.strip()][-3:])[:300]
-            common.log(job or "worker", f"the build of {project} could not run ({rc}) — not a compile error, so the "
-                                        f"push is not held for it: {tail}")
-            continue
+        if cannot or not lines:
+            tail = " | ".join(cannot[:1] or [line.strip() for line in output.strip().splitlines()
+                                             if line.strip()][-3:])[:300] or "no output"
+            common.log(job or "worker", f"the build of {project} could not run ({rc}) — not a compile error: "
+                                        f"nothing is pushed, a launch failure: {tail}")
+            raise BuildCannotRun(f"{harness.BUILD_CANNOT_RUN}: {project} ({rc}): {tail}")
         errors.extend(line for line in dict.fromkeys(lines) if line not in errors)
     return errors[:40]
 
@@ -611,6 +621,8 @@ def drive(cfg: common.Config, number: int, rework_pr: int | None) -> int:
             except OSError as exc:
                 raise common.StateError(f"#{opened['pr']} opened, but {pr_file} could not be written: {exc}") from exc
             common.log(job, f"opened #{opened['pr']} at the first commit, auto-merge not armed yet")
+        except BuildCannotRun:  # stops the session (run_session kills it and re-raises): never a push
+            raise
         except LaneError as exc:
             common.log(job, f"could not open the pull request at the first commit — {exc}")
 
@@ -625,24 +637,30 @@ def drive(cfg: common.Config, number: int, rework_pr: int | None) -> int:
     charged = before["charged"]  # what this run cost: handed back if it answers with no change
     launches = before["launch_failures"]  # continued if the sandbox refuses its commit (lunate-lane#111)
     harness.note_launched(number)  # from here a failure is the run's own; before it, the launch's (#1061)
-    try:
-        outcome = harness.run_session(prompt=text, **session)
-    except harness.HarnessError as exc:
-        if use == harness.LUNATE:  # failed in setup: the next attempt runs on Pi
-            harness.note_fallback(number, f"Lunate failed in setup: {exc}")
-        raise
     failing: list = []
-    for round_no in range(1, BUILD_FIX_ROUNDS + 2):
-        if not rework_pr and common.wt_git(cfg, worktree, "rev-parse", "HEAD") == start_head:
-            break  # a new card with no commit: nothing to push, nothing to build
-        # a rework builds its head even without a new commit: a head that does not compile goes back to the session
-        failing = build_errors(cfg, worktree, scratch, job)
-        if not failing or round_no > BUILD_FIX_ROUNDS or outcome.stalled or outcome.rc != 0:
-            break
-        common.log(job, f"the build fails before the push ({len(failing)} error(s), first: {failing[0][:160]}) — "
-                        f"back to the same session to fix it (round {round_no} of {BUILD_FIX_ROUNDS})")
-        outcome = harness.run_session(prompt=build_fix_prompt(failing), session_id=outcome.session_id or None,
-                                      **session)
+    cannot_build = ""  # the build could not run (lunate-lane#118): a launch failure, nothing pushed
+    try:
+        try:
+            outcome = harness.run_session(prompt=text, **session)
+        except harness.HarnessError as exc:
+            if use == harness.LUNATE:  # failed in setup: the next attempt runs on Pi
+                harness.note_fallback(number, f"Lunate failed in setup: {exc}")
+            raise
+        for round_no in range(1, BUILD_FIX_ROUNDS + 2):
+            if not rework_pr and common.wt_git(cfg, worktree, "rev-parse", "HEAD") == start_head:
+                break  # a new card with no commit: nothing to push, nothing to build
+            # a rework builds its head even without a new commit: a head that does not compile goes back to the session
+            failing = build_errors(cfg, worktree, scratch, job)
+            if not failing or round_no > BUILD_FIX_ROUNDS or outcome.stalled or outcome.rc != 0:
+                break
+            common.log(job, f"the build fails before the push ({len(failing)} error(s), first: {failing[0][:160]}) — "
+                            f"back to the same session to fix it (round {round_no} of {BUILD_FIX_ROUNDS})")
+            outcome = harness.run_session(prompt=build_fix_prompt(failing), session_id=outcome.session_id or None,
+                                          **session)
+    except BuildCannotRun as exc:  # at the early open (the session was stopped) or at the gate after it
+        cannot_build = str(exc)
+    if cannot_build:
+        return build_cannot_run(cfg, number, worktree, rework_pr, cannot_build, charged, launches, job)
     new_commit = common.wt_git(cfg, worktree, "rev-parse", "HEAD") != start_head
     if use == harness.LUNATE and not new_commit:
         harness.note_fallback(number, f"the Lunate session ended without a commit ({harness.describe_rc(outcome.rc)}"
@@ -980,6 +998,24 @@ def ref_refused(cfg: common.Config, card: int, rework_pr: int | None, refused: s
     return 1
 
 
+def build_cannot_run(cfg: common.Config, card: int, worktree: pathlib.Path, rework_pr: int | None, reason: str,
+                     charged: dict, launches: int, job: str) -> int:
+    """The build gate could not build at all (lunate-lane#118: global.json's SDK missing, so #1190–#1194 were
+    pushed with no local build). As a refused ref write: a launch failure though the session ran — nothing pushed,
+    the worktree kept, no idle run, rework round or fix, a queue-failure record handed back; parked as "launch
+    failing" at the cap."""
+    try:  # a session stopped at its first commit may have left a detached HEAD (#113)
+        reattach(cfg, worktree, card)
+    except LaneError as exc:
+        common.log(job, f"could not check the worktree for a detached HEAD — {exc}")
+    n = harness.note_ref_refused(card, charged, reason, launches)
+    common.log(job, f"LAUNCH FAILED: the build could not run ({n} in a row, cap: {harness.cap('launch')}) — not "
+                    f"counted as a run or a rework round, nothing pushed, the worktree is kept: {reason}")
+    if harness.at_cap("launch", n):
+        park_launch(cfg, card, rework_pr, n, job)
+    return 1
+
+
 def park_launch(cfg: common.Config | None, card: int, rework_pr: int | None, n: int, job: str) -> None:
     """Park a card whose launches failed `n` times in a row (#1061): a parked card frees its WIP slot and its area,
     so one broken setup does not hold up its whole area. The digest reads "launch failing: <reason>"."""
@@ -991,6 +1027,7 @@ def park_launch(cfg: common.Config | None, card: int, rework_pr: int | None, n: 
         if cfg is not None:
             target = rework_pr or rework_pr_of(cfg, card) or card
             when = ("failed: the sandbox refused the session's commit" if reason.startswith(harness.REF_REFUSED)
+                    else "failed: the lane could not build the branch" if reason.startswith(harness.BUILD_CANNOT_RUN)
                     else "failed before a session started")
             park(cfg, card, target, "launch", detail=f"{n} launches in a row {when} — launch failing: {reason}")
     except LaneError as exc:

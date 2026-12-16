@@ -471,6 +471,55 @@ class FeedTests(unittest.TestCase):
         self.assertNotIn(3, [l.card for l in self.started])
 
 
+class SdkFeedTests(FeedTests):
+    """lunate-lane#118: while the SDK global.json pins is missing from ~/.dotnet no worker starts, and the feeder
+    says so once, not every tick."""
+
+    def log(self) -> str:
+        return (self.state.cfg.state / "logs" / "feed.log").read_text()
+
+    def test_no_worker_starts_while_the_pinned_sdk_is_missing_and_it_is_said_once(self) -> None:
+        with mock.patch.object(harness, "sdk_missing", return_value="11.0.101"):
+            self.assertEqual(feed.main(), 0)
+            self.assertEqual(feed.main(), 0)
+        self.assertEqual(self.started, [])
+        self.assertEqual(self.log().count("lane: SDK 11.0.101 missing"), 1)
+        self.assertEqual(harness.idle_runs(2), 0, "nothing charged for a card that did not start")
+        self.assertEqual(harness.rework_rounds(9, 50), 0)
+        self.assertEqual(harness.sdk_reported(), "11.0.101")
+        self.assertEqual(feed.main(), 0)  # installed
+        self.assertEqual([l.card for l in self.started], [9, 2, 1])
+        self.assertIn("lane: SDK 11.0.101 is no longer missing — workers start again", self.log())
+        self.assertEqual(harness.sdk_reported(), "")
+
+    def test_a_new_missing_version_is_said_again(self) -> None:
+        for version in ("11.0.101", "11.0.101", "11.0.102"):
+            with mock.patch.object(harness, "sdk_missing", return_value=version):
+                feed.main()
+        self.assertEqual(self.log().count("lane: SDK 11.0.101 missing"), 1)
+        self.assertEqual(self.log().count("lane: SDK 11.0.102 missing"), 1)
+
+    def test_a_pin_that_cannot_be_read_starts_no_worker(self) -> None:
+        with mock.patch.object(harness, "sdk_missing",
+                               side_effect=harness.HarnessError("origin/main:global.json is not valid JSON")):
+            self.assertEqual(feed.main(), 0)
+        self.assertEqual(self.started, [])
+        self.assertIn("lane: the pinned .NET SDK could not be checked — no worker starts: origin/main:global.json "
+                      "is not valid JSON", self.log())
+
+    def test_a_dry_run_records_nothing(self) -> None:
+        with mock.patch.object(harness, "sdk_missing", return_value="11.0.101"):
+            feed.tick(dry_run=True)
+        self.assertEqual(harness.sdk_reported(), "")
+        self.assertIn("would not start card #2: the pinned SDK is missing", self.log())
+
+    def test_the_digest_lists_it_under_waiting_on_you(self) -> None:
+        from scripts import digest
+
+        lines = digest.waiting_on_you(self.state.cfg, [], [], REQUIRED, {}, [], [], sdk_missing="11.0.101")
+        self.assertIn("  lane: SDK 11.0.101 missing — global.json pins it; install it in ~/.dotnet", lines)
+
+
 class StartTests(unittest.TestCase):
     def setUp(self) -> None:
         self.state = TempState()
