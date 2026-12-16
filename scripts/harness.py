@@ -3,7 +3,7 @@
 Vendored from the old lane's `worker_harness.py` (the Pi adapter, its minimal environment and the leaked
 tool-markup check) and `lunate-claims.py` (a pid file per running worker), cut down to what this lane uses.
 
-A session gets a minimal environment: PATH (with the pinned .NET SDK first when it exists), a HOME of its own
+A session gets a minimal environment: PATH (with `~/.dotnet` first, always), a HOME of its own
 under its scratch directory (seeded with only what Pi needs), a private TMPDIR, and the model credential. It is
 handed no GitHub credential: `gh` points at an empty config directory and git's credential helpers are blanked,
 so the lane, not the session, pushes and opens pull requests as the worker identity.
@@ -138,6 +138,11 @@ def session_home(cfg: common.Config, scratch: pathlib.Path, real_home: pathlib.P
     return home
 
 
+def dotnet_root(real_home: pathlib.Path | None = None) -> pathlib.Path:
+    """The one .NET install every session, build and SDK check uses (lunate-lane#118)."""
+    return (real_home or pathlib.Path.home()) / ".dotnet"
+
+
 def session_path(cfg: common.Config) -> str:
     """The PATH every session runs with: the same from cron, a terminal or an orchestrator (#59)."""
     return str(cfg.harness.get("path") or DEFAULT_PATH)
@@ -183,10 +188,11 @@ def session_env(cfg: common.Config, scratch: pathlib.Path, extra: dict | None = 
            "GIT_CONFIG_KEY_1": "gc.auto", "GIT_CONFIG_VALUE_1": "0",
            "GIT_CONFIG_KEY_2": "maintenance.auto", "GIT_CONFIG_VALUE_2": "false",
            cfg.harness["credential_env"]: read_credential(cfg)}
-    dotnet = real_home / ".dotnet"
-    if (dotnet / "dotnet").exists():
-        env["PATH"] = f"{dotnet}{os.pathsep}{path}"
-        env["DOTNET_ROOT"] = str(dotnet)
+    # dotnet is always `~/.dotnet`'s, never /usr/local/share/dotnet through /usr/local/bin: a missing install there
+    # is the feeder's SDK check to report (`sdk_missing`, lunate-lane#118), not a reason to fall back to another one
+    dotnet = dotnet_root(real_home)
+    env["PATH"] = f"{dotnet}{os.pathsep}{path}"
+    env["DOTNET_ROOT"] = str(dotnet)
     packages = real_home / ".nuget" / "packages"
     if packages.is_dir():
         env["NUGET_PACKAGES"] = str(packages)  # a package cache, no credentials: spares a full restore per run
@@ -585,6 +591,7 @@ def _events(log_path: pathlib.Path):
 
 
 REF_REFUSED = "lane: sandbox refused git ref write"
+BUILD_CANNOT_RUN = "lane: build could not run"  # lunate-lane#118: no SDK, no restore — never a push
 # git's words for a ref or reflog write it could not make; with "unable to create directory" (a ref folder) or
 # "Operation not permitted" on the same line, the sandbox refused it, not a concurrent lock
 _REF_WRITE = re.compile(r"cannot lock ref|unable to create directory for|unable to create '[^']*\.lock'|"
@@ -1517,7 +1524,8 @@ def note_launch_failure(card: int, reason: str) -> int:
 
 
 def note_ref_refused(card: int, charged: dict, reason: str, before: int = 0) -> int:
-    """A session the sandbox refused its commit (`ref_write_refused`, lunate-lane#111): the lane's setup failed,
+    """A session the sandbox refused its commit (`ref_write_refused`, lunate-lane#111), or whose build could not
+    run (`BUILD_CANNOT_RUN`, lunate-lane#118): the lane's setup failed,
     not the worker, so it is a launch failure though its session ran. `charged` — what its launch was charged, read
     before `note_launched` cleared it — is handed back, with a pending no-ask, and the failures in a row are
     counted with `reason`, continuing `before`: the count `note_launched` cleared when this session started.
@@ -1528,7 +1536,7 @@ def note_ref_refused(card: int, charged: dict, reason: str, before: int = 0) -> 
     _refund(data, charged)
     if charged.get("kind") and charged.get("pr"):
         data["no_ask"] = charged["no_ask"]
-        release_ejection_rework(charged["pr"])  # the sandbox, not the worker, stopped it (lunate-lane#115)
+        release_ejection_rework(charged["pr"])  # the lane, not the worker, stopped it (lunate-lane#115)
     first = next((line.strip() for line in str(reason).splitlines() if line.strip()), REF_REFUSED)
     data["charged"], data["launch"], data["died"] = {}, first[:DIED_LIMIT], ""
     data["launch_failures"] = max(int(before), data["launch_failures"]) + 1
@@ -1769,6 +1777,129 @@ def lane_code() -> dict:
                 "at": float(data["at"])}
     except (OSError, ValueError, KeyError, TypeError):
         return {}
+
+
+# --- the pinned .NET SDK (lunate-lane#118): lunate#1176 pinned 11.0.101 with rollForward disable, the Mini had
+#     11.0.100, every build answered sdk-not-found, and #1190–#1194 were pushed with no local build. The feeder
+#     starts no worker while the SDK global.json pins is not in `~/.dotnet`, and says so once.
+
+ROLL_FORWARD = {"disable": "exact", "patch": "band", "latestpatch": "band", "feature": "minor", "latestfeature": "minor",
+                "minor": "major", "latestminor": "major", "major": "any", "latestmajor": "any"}
+_SDK_VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)(-\S+)?$")
+
+
+def sdk_pin(cfg: common.Config) -> dict | None:
+    """What `global.json` on `origin/<base>` of the product checkout pins: {version, rollForward, allowPrerelease},
+    or None when it has no global.json or no sdk.version. Unreadable or malformed is an error, never "no pin"."""
+    ref = f"origin/{cfg.base}:global.json"
+    try:
+        listed = common.git(cfg.checkout, "ls-tree", "--name-only", f"origin/{cfg.base}", "--", "global.json")
+        if not listed.strip():
+            return None
+        text = common.git(cfg.checkout, "show", ref)
+    except LaneError as exc:
+        raise HarnessError(f"{ref} could not be read: {exc}") from exc
+    try:
+        sdk = (json.loads(text) or {}).get("sdk") or {}
+    except (ValueError, AttributeError) as exc:
+        raise HarnessError(f"{ref} is not valid JSON: {exc}") from exc
+    if not isinstance(sdk, dict):
+        raise HarnessError(f"{ref}: `sdk` is not an object")
+    version = str(sdk.get("version") or "").strip()
+    if not version:
+        return None
+    if not _SDK_VERSION.match(version):
+        raise HarnessError(f"{ref}: sdk.version {version!r} is not an SDK version")
+    roll = str(sdk.get("rollForward") or "latestPatch")
+    if roll.lower() not in ROLL_FORWARD:
+        raise HarnessError(f"{ref}: rollForward {roll!r} is not one dotnet knows")
+    return {"version": version, "rollForward": roll,
+            "allowPrerelease": bool(sdk.get("allowPrerelease", "-" in version))}
+
+
+def installed_sdks(real_home: pathlib.Path | None = None) -> list[str]:
+    """The SDK versions `~/.dotnet/dotnet --list-sdks` names; [] when there is no `~/.dotnet/dotnet`. It runs no
+    project code: `--list-sdks` reads only the install, from the state folder (no global.json there)."""
+    root = dotnet_root(real_home)
+    binary = root / "dotnet"
+    if not binary.exists():
+        return []
+    env = {"PATH": f"{root}{os.pathsep}{DEFAULT_PATH}", "HOME": str(real_home or pathlib.Path.home()),
+           "DOTNET_ROOT": str(root), "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1",
+           "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1"}
+    try:
+        done = subprocess.run([str(binary), "--list-sdks"], cwd=str(common.state_dir()), env=env,
+                              capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise HarnessError(f"`{binary} --list-sdks` could not run ({exc.__class__.__name__}: {exc})") from exc
+    if done.returncode != 0:
+        raise HarnessError(f"`{binary} --list-sdks` exited {done.returncode}: {(done.stderr or done.stdout).strip()[:200]}")
+    return [line.split()[0] for line in done.stdout.splitlines() if line.strip()]
+
+
+def _sdk_key(version: str) -> tuple | None:
+    match = _SDK_VERSION.match(version)
+    if not match:
+        return None
+    major, minor, patch = (int(match[i]) for i in (1, 2, 3))
+    return major, minor, patch // 100, patch % 100, match[4] or ""
+
+
+def sdk_satisfies(pin: dict, installed: list[str]) -> bool:
+    """Whether dotnet would pick an installed SDK for `pin` (global.json's rollForward: `disable` the exact version;
+    `patch`/`latestPatch` its feature band, at or above its patch; `feature` its major.minor; `minor` its major;
+    `major` anything at or above it). A prerelease is taken only with allowPrerelease, or as the exact pin."""
+    want = _sdk_key(pin["version"])
+    scope = ROLL_FORWARD[pin["rollForward"].lower()]
+    for version in installed:
+        have = _sdk_key(version)
+        if have is None:
+            continue
+        if version == pin["version"]:
+            return True
+        if scope == "exact" or (have[4] and not pin["allowPrerelease"]):
+            continue
+        same = {"band": 3, "minor": 2, "major": 1, "any": 0}[scope]
+        if have[:same] == want[:same] and have[:4] >= want[:4]:
+            return True
+    return False
+
+
+def sdk_missing(cfg: common.Config, real_home: pathlib.Path | None = None) -> str:
+    """The SDK version global.json pins when `~/.dotnet` cannot satisfy it, else "" (also when nothing is pinned).
+    Raises HarnessError when the pin or the install cannot be read."""
+    pin = sdk_pin(cfg)
+    if pin is None or sdk_satisfies(pin, installed_sdks(real_home)):
+        return ""
+    return pin["version"]
+
+
+def _sdk_record() -> pathlib.Path:
+    return common.state_dir() / "sdk-missing.json"
+
+
+def sdk_reported() -> str:
+    """The missing SDK version the feeder last reported, or "" (none, or it is installed again)."""
+    try:
+        return str(json.loads(_sdk_record().read_text()).get("version") or "")
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError, AttributeError) as exc:
+        raise StateError(f"the SDK record {_sdk_record()} could not be read: {exc}") from exc
+
+
+def note_sdk_missing(version: str) -> None:
+    """Record the missing SDK the feeder reported ("" clears it), so it is reported once, not every tick."""
+    path = _sdk_record()
+    try:
+        if not version:
+            path.unlink(missing_ok=True)
+            return
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"version": version, "at": time.time()}))
+        os.replace(tmp, path)
+    except OSError as exc:
+        raise StateError(f"the SDK record {path} could not be written: {exc}") from exc
 
 
 PARKED_WHY = {"idle": "runs with no new commit", "reworks": "rework rounds used up",

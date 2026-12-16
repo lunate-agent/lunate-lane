@@ -145,7 +145,7 @@ def _left_open(cfg: common.Config, number: int) -> bool:
 
 def waiting_on_you(cfg: common.Config, decisions: list, pulls: list, required: frozenset, parked: dict,
                    merged: list, cards: list, flag_errors: dict | None = None, codeowners: tuple = (),
-                   train: tuple | None = None, lane_code: dict | None = None) -> list[str]:
+                   train: tuple | None = None, lane_code: dict | None = None, sdk_missing: str = "") -> list[str]:
     """The lines a maintainer acts on, short enough for a phone: open decisions (oldest first, with the cards each
     blocks), every parked card whatever the reason (its reason and a link), a park whose label or assignment
     failed, pull requests waiting for a maintainer's approval (`code-owner review: #n (paths)` when the bot approved
@@ -153,6 +153,8 @@ def waiting_on_you(cfg: common.Config, decisions: list, pulls: list, required: f
     open, and a release train held on open cards (`release.train_held`): each one by number and what it is."""
     url = f"https://github.com/{cfg.slug}"
     lines = []
+    if sdk_missing:  # the feeder starts no worker until it is installed (lunate-lane#118)
+        lines.append(f"  lane: SDK {sdk_missing} missing — global.json pins it; install it in ~/.dotnet")
     if (lane_code or {}).get("behind"):  # the feeder's last tick: the code cron runs is not what main says
         lines.append(f"  lane code {lane_code['behind']} commit(s) behind origin/{common.LANE_BASE}: pull "
                      f"{_home(common.ROOT)}")
@@ -284,6 +286,14 @@ def umbrella_lines(cfg: common.Config, cards: list) -> list[str]:
     return lines
 
 
+def _sdk_missing() -> str:
+    """The missing SDK the feeder reported (lunate-lane#118); an unreadable record is shown, not a pass."""
+    try:
+        return harness.sdk_reported()
+    except common.StateError as exc:
+        return f"(record unreadable: {exc})"
+
+
 def compose(cfg: common.Config, cards: list, pulls: list, merged: list, required: frozenset,
             now: datetime.datetime, parked: dict | None = None, running: dict | None = None,
             kept: dict | None = None, decisions: list | None = None, died: dict | None = None,
@@ -292,14 +302,14 @@ def compose(cfg: common.Config, cards: list, pulls: list, merged: list, required
             scratch: list | None = None, releasing: str = "", train: tuple | None = None,
             lane_code: dict | None = None, stats_week: list | None = None,
             merged_week: list | None = None, launches: dict | None = None, pushes: dict | None = None,
-            measurements: dict | None = None) -> str:
+            measurements: dict | None = None, sdk_missing: str = "") -> str:
     running = running or {}
     parked = parked or {}
     flight = in_flight(cfg, pulls, running, frozenset(parked))
     lines = [f"Lunate lane — {now:%Y-%m-%d}",
              *([f"Release: {releasing}"] if releasing else []),  # an open `lane.py release`: where it stands
              *waiting_on_you(cfg, decisions or [], pulls, required, parked, merged, cards, flag_errors, codeowners,
-                             train, lane_code),
+                             train, lane_code, sdk_missing),
              f"{cfg.milestone}: {len(cards)} open issue(s)",
              f"WIP {len(flight)} of {cfg.wip_limit}" + (": " + ", ".join(flight) if flight else "")]
     lines.append(f"Open PRs ({len(pulls)}):" if pulls else "Open PRs: none")
@@ -373,7 +383,7 @@ def tick() -> None:
                       release.status() if release.intent() else "", train_held(cfg), harness.lane_code(),
                       harness.session_stats((now - datetime.timedelta(days=7)).timestamp()),
                       merged_week, launches=harness.launch_info(), pushes=harness.push_info(),
-                      measurements=harness.measurements())
+                      measurements=harness.measurements(), sdk_missing=_sdk_missing())
     latest = common.state_dir("digest") / "latest.md"
     try:
         latest.write_text(message + "\n", encoding="utf-8")

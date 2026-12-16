@@ -344,9 +344,17 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
    session's sandbox and environment without the model key. Compile errors (`file(line,col): error CS0103: …`)
    are never pushed: they go back into the same Pi session (`--session-id`) to fix, up to 2 rounds; a run that
    ends still failing is not pushed and counts as an idle run. The early open at the first commit builds too, and
-   waits for a commit that builds. A build that cannot run at all (no error line: a timeout, a hung restore) is
-   logged and does not hold the push — CI still builds it (#856: CS0103 in a new test file, pushed because the
-   worker built only the project it changed).
+   waits for a commit that builds (#856: CS0103 in a new test file, pushed because the worker built only the
+   project it changed). **A build that cannot run is never a push** (lunate-lane#118): no SDK, a failed or hung
+   restore (NETSDK1004/1005, NU1301), an SDK-resolver error (MSB4236, NETSDK1141, NETSDK1045), a timeout, or a
+   failure with no compile-error line stops the session — at the early open too — as a launch failure: nothing
+   pushed, the worktree kept, nothing charged, parked as "launch failing: lane: build could not run: …" at the cap.
+   lunate#1176 pinned SDK 11.0.101 (`rollForward: disable`), the Mini had 11.0.100, and #1190–#1194 had gone out
+   with no local build. **Before starting workers the feeder checks the pinned SDK**: `global.json` on
+   `origin/<base>` of the product checkout against `~/.dotnet/dotnet --list-sdks`, by its `rollForward`. While it
+   is missing no worker starts (nothing is charged); the feed log says `lane: SDK <v> missing` once
+   (`<state>/sdk-missing.json`), the digest lists it under "Waiting on you", and its return is logged once. A
+   global.json that cannot be read starts no worker either.
    **Before every push** the diff's added lines (against `origin/main`), the pull request's title and its body
    are scanned for the shapes that are secrets by construction (private keys, GitHub tokens, `sk-`/`oc_` keys,
    AWS keys, JWTs) and the model credential. A match pushes nothing, parks the card, comments once naming the kind
@@ -475,7 +483,8 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
   environment), and a `.gitconfig` holding only the checkout's `user.name` and `user.email`. `NUGET_PACKAGES`
   points at the real `~/.nuget/packages` cache.
 - The session's PATH: the lane's own, `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin` (with
-  `~/.dotnet` first when it exists), or `harness.path` in `lane.json` — never the caller's. A session must run the
+  `~/.dotnet` first, and `DOTNET_ROOT=~/.dotnet`, always — never `/usr/local/share/dotnet` through
+  `/usr/local/bin`), or `harness.path` in `lane.json` — never the caller's. A session must run the
   same `pi` and `node` from cron, a terminal or an orchestrator: `lane.py rereview 927`, run by an orchestrator whose
   PATH put a bundled node v22 first, died twice by SIGSEGV (`process.title` under the sandbox, #59). A session that
   dies by a signal is reported by name (`killed by SIGSEGV (rc -11)`), and `rereview` then exits non-zero.

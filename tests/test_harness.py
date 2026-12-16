@@ -16,6 +16,7 @@ from scripts.common import StateError  # noqa: E402
 from tests.helpers import TempState  # noqa: E402
 
 SECRET = "sk-test-credential-value"
+REAL_SDK_MISSING = harness.sdk_missing  # captured before TempState stands it in
 
 
 def event(text):
@@ -158,6 +159,93 @@ class CredentialAndEnvTests(HarnessCase):
     def test_a_model_without_a_provider_is_refused(self) -> None:
         with self.assertRaises(harness.HarnessError):
             harness.argv(self.cfg, "bare-model", self.state.root, "s1", "p")
+
+
+class SdkTests(HarnessCase):
+    """lunate-lane#118: lunate#1176 pinned SDK 11.0.101 with rollForward disable; the Mini's ~/.dotnet had 11.0.100,
+    every lane build answered sdk-not-found, and #1190–#1194 went out with no local build."""
+
+    def pin(self, text: str | None) -> None:
+        repo = self.cfg.checkout
+        if text is not None:
+            (repo / "global.json").write_text(text)
+            subprocess.run(["git", "-C", str(repo), "add", "global.json"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "pin"], check=True)
+        subprocess.run(["git", "-C", str(repo), "update-ref", f"refs/remotes/origin/{self.cfg.base}", "HEAD"],
+                       check=True)
+
+    def install(self, *versions: str) -> None:
+        dotnet = self.real_home / ".dotnet" / "dotnet"
+        dotnet.parent.mkdir(parents=True, exist_ok=True)
+        lines = "".join(f"echo '{v} [{dotnet.parent}/sdk]'\n" for v in versions)
+        dotnet.write_text(f"#!/bin/sh\n[ \"$1\" = --list-sdks ] || exit 9\n{lines}")
+        dotnet.chmod(0o755)
+
+    PIN_1176 = '{"sdk": {"version": "11.0.101", "rollForward": "disable", "allowPrerelease": false}}'
+
+    def test_1176s_pin_is_missing_on_the_minis_install(self) -> None:
+        self.pin(self.PIN_1176)
+        self.install("10.0.103", "10.0.403", "11.0.100")
+        self.assertEqual(REAL_SDK_MISSING(self.cfg, self.real_home), "11.0.101")
+        self.install("11.0.100", "11.0.101")
+        self.assertEqual(REAL_SDK_MISSING(self.cfg, self.real_home), "")
+
+    def test_no_dotnet_in_the_home_is_missing_not_a_fallback_to_another_install(self) -> None:
+        self.pin(self.PIN_1176)
+        self.assertEqual(harness.installed_sdks(self.real_home), [])
+        self.assertEqual(REAL_SDK_MISSING(self.cfg, self.real_home), "11.0.101")
+
+    def test_no_global_json_pins_nothing(self) -> None:
+        self.pin(None)
+        self.assertIsNone(harness.sdk_pin(self.cfg))
+        self.assertEqual(REAL_SDK_MISSING(self.cfg, self.real_home), "")
+        self.pin('{"test": {"runner": "Microsoft.Testing.Platform"}}')
+        self.assertIsNone(harness.sdk_pin(self.cfg))
+
+    def test_an_unreadable_pin_is_an_error_never_no_pin(self) -> None:
+        with self.assertRaisesRegex(harness.HarnessError, "global.json could not be read"):
+            harness.sdk_pin(self.cfg)  # no origin/main at all
+        self.pin("{not json")
+        with self.assertRaisesRegex(harness.HarnessError, "is not valid JSON"):
+            harness.sdk_pin(self.cfg)
+        self.pin('{"sdk": {"version": "11.0.101", "rollForward": "sideways"}}')
+        with self.assertRaisesRegex(harness.HarnessError, "rollForward 'sideways'"):
+            harness.sdk_pin(self.cfg)
+
+    def test_the_pin_is_read_from_origin_not_the_working_tree(self) -> None:
+        self.pin(self.PIN_1176)
+        (self.cfg.checkout / "global.json").write_text('{"sdk": {"version": "10.0.103"}}')
+        self.assertEqual(harness.sdk_pin(self.cfg),
+                         {"version": "11.0.101", "rollForward": "disable", "allowPrerelease": False})
+
+    def test_roll_forward_matches_what_dotnet_would_pick(self) -> None:
+        def ok(version, roll, *installed, pre=False):
+            return harness.sdk_satisfies({"version": version, "rollForward": roll, "allowPrerelease": pre},
+                                         list(installed))
+
+        self.assertFalse(ok("11.0.101", "disable", "11.0.100", "11.0.102"))
+        self.assertTrue(ok("11.0.101", "disable", "11.0.101"))
+        self.assertTrue(ok("11.0.101", "latestPatch", "11.0.105"), "same feature band, higher patch")
+        self.assertFalse(ok("11.0.101", "latestPatch", "11.0.100"), "a lower patch never")
+        self.assertFalse(ok("11.0.101", "patch", "11.0.200"), "another feature band")
+        self.assertTrue(ok("11.0.101", "latestFeature", "11.0.200"))
+        self.assertFalse(ok("11.0.101", "feature", "11.1.100"))
+        self.assertTrue(ok("11.0.101", "minor", "11.1.100"))
+        self.assertFalse(ok("11.0.101", "latestMinor", "12.0.100"))
+        self.assertTrue(ok("11.0.101", "latestMajor", "12.0.100"))
+        self.assertFalse(ok("11.0.101", "latestPatch", "11.0.102-preview.1"), "no prerelease unless allowed")
+        self.assertTrue(ok("11.0.101", "latestPatch", "11.0.102-preview.1", pre=True))
+
+    def test_the_session_always_resolves_dotnet_from_the_homes_dotnet(self) -> None:
+        """Even with no ~/.dotnet: never /usr/local/share/dotnet through /usr/local/bin."""
+        for installed in (False, True):
+            if installed:
+                self.install("11.0.101")
+            with self.subTest(installed=installed):
+                env = harness.session_env(self.cfg, self.state.root / "scratch", real_home=self.real_home)
+                self.assertEqual(env["DOTNET_ROOT"], str(self.real_home / ".dotnet"))
+                self.assertEqual(env["PATH"].split(os.pathsep)[0], str(self.real_home / ".dotnet"))
+                self.assertNotIn("/usr/local/share/dotnet", env["PATH"])
 
 
 class SandboxTests(HarnessCase):
