@@ -25,7 +25,7 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from scripts import common, dispatch_card, github, harness, identity, verdict  # noqa: E402
+from scripts import common, dispatch_card, github, harness, identity, plan_meter, verdict  # noqa: E402
 from scripts.common import LaneError  # noqa: E402
 
 JOB = "review"
@@ -514,6 +514,10 @@ def tick(dry_run: bool = False) -> None:
     if not pulls:
         common.log(JOB, "nothing due for review")
     for p in pulls:
+        # each review is a session on the opencode-go plan, and one can run long: the meters are read before each
+        # (lunate-lane#119); a hold is reported once by the gate, and the rest wait for the next tick
+        if not plan_meter.gate(cfg, JOB, dry_run):
+            break
         if dry_run:
             common.log(JOB, f"#{p.number} would be reviewed at {p.head[:8]} on {reviewer_model(cfg, p)}")
             continue

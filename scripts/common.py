@@ -76,6 +76,9 @@ class Config:
     parked_label: str  # on a parked card and its open pull request (`lane/parked`)
     parked_assignee: str  # who a parked card and its pull request are assigned to
     harness: dict
+    plan_usage_url: str  # the opencode-go plan's meters, read before any session starts (lunate-lane#119)
+    plan_limit: float  # percent at which any meter holds every new session
+    plan_reserve: float  # percent of the monthly pool kept for the maintainer: monthly holds at 100 - this
     checkout: pathlib.Path
     state: pathlib.Path
     app_config: pathlib.Path
@@ -123,6 +126,9 @@ def load_config(path: pathlib.Path | None = None) -> Config:
         ready_job=str(_need(data, "checks", "ready_job")),
         parked_label=str(_need(data, "parked", "label")), parked_assignee=str(_need(data, "parked", "assignee")),
         harness=dict(_need(data, "harness")),
+        plan_usage_url=str(_need(data, "plan", "usage_url")),
+        plan_limit=float(_need(data, "plan", "limit_percent")),
+        plan_reserve=float(_need(data, "plan", "reserve_percent")),
         checkout=expand("paths", "checkout"), state=expand("paths", "state"),
         app_config=expand("paths", "app_config"), pins=expand("paths", "pins"),
     )
@@ -133,6 +139,12 @@ def load_config(path: pathlib.Path | None = None) -> Config:
     for kind, model in (("full", cfg.reviewer_full), ("light", cfg.reviewer_light)):
         if model == cfg.worker_model:
             raise ConfigError(f"the {kind} reviewer model must differ from the worker model ({model})")
+    if not 0 < cfg.plan_limit <= 100:
+        raise ConfigError(f"plan.limit_percent must be over 0 and at most 100, not {cfg.plan_limit:g}")
+    if not 0 <= cfg.plan_reserve < 100:
+        raise ConfigError(f"plan.reserve_percent must be at least 0 and under 100, not {cfg.plan_reserve:g}")
+    if not cfg.plan_usage_url.startswith("https://"):
+        raise ConfigError("plan.usage_url must be an https:// URL")
     for key in ("binary", "credential_file", "credential_key", "credential_env", "session_timeout", "stall_idle"):
         _need(data, "harness", key)
     return cfg

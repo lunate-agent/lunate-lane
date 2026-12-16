@@ -42,6 +42,20 @@ race for `.git/config.lock`; new branches are cut with `--no-track`. Each cron j
 (`<state>/locks/<job>.lock`, a kernel `flock`, so two runs never overlap and a crash never leaves it held),
 logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
 
+**The plan meters gate every session** (lunate-lane#119). Worker and reviewer sessions all run on the opencode-go
+plan the maintainer's own evals use, and its monthly pool is small. Before the feeder starts a worker (once per
+tick, at the first launch that would start a session) and before each review, the lane reads the plan's meters,
+`GET plan.usage_url` (`https://opencode.ai/zen/go/v1/usage`, the endpoint Hermes reads for `/usage`) with the
+model credential as a bearer token. If any meter (rolling, weekly or monthly) is at `plan.limit_percent` (90) or
+over, no session starts. The monthly meter holds at `100 - plan.reserve_percent` (10, kept for the maintainer's
+evals) when that is lower. A reading that fails, is not JSON, or lacks any meter's percent is **unknown**, and
+unknown holds too (rule 1). A hold is logged once, as `lane: plan meter <name> at N%` or `lane: plan meter unknown
+— <reason>`, and again only when the meter that holds changes. It is kept in `<state>/plan-meter.json`, which both
+jobs share, and the digest lists it under "Waiting on you". The first reading all under the limit removes it and
+logs `lane: plan meters under the limit again — sessions resume`. A held launch counts no attempt or round. A tick
+with no session to start reads nothing. Parks, enqueues, reruns, requeues, cleanup and releases go on during a
+hold, and so does a worker run already started. `lane.py rereview`, a maintainer's explicit command, is not held.
+
 1. **Feeder** (`scripts/feed.py`, every 10 minutes). Reads the open issues of the milestone, every open pull
    request, the worker identity's pull requests in full, and the running-worker records, then starts:
    - **rework first**: a worker pull request whose reviewer requested changes *on its current head* goes back to
@@ -474,6 +488,8 @@ logs to `<state>/logs/<job>.log`, and exits non-zero when a read failed.
   `OPENCODE_GO_API_KEY=…` (`harness.credential_key`). It must be mode 600 — any other mode is refused and the
   session does not start. It is exported to the session as `harness.credential_env` and never logged or put in
   argv. (The old lane's `~/.hermes/.env` is no longer read.)
+- `plan` in `lane.json`: `usage_url`, `limit_percent` and `reserve_percent` for the plan-meter gate (see How
+  the loop runs). The meters are read with the same model credential.
 - State: `~/.local/state/lunate-lane/`: `locks/`, `logs/`, `workers/` (one pid file per running worker, with
   its session's process group), `attempts/` (idle-run, rework and fix counts, and parks — read and changed with `scripts/lane.py`),
   `worktrees/`, `reviews/`, `reviewing/` (one record per running review), `scratch/` (each session's TMPDIR and its own `home/`), `sessions/` (Pi event logs),

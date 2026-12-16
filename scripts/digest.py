@@ -16,7 +16,7 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from scripts import cleanup, common, github, harness, parked, release  # noqa: E402
+from scripts import cleanup, common, github, harness, parked, plan_meter, release  # noqa: E402
 from scripts.common import GhError, LaneError  # noqa: E402
 
 JOB = "digest"
@@ -145,7 +145,8 @@ def _left_open(cfg: common.Config, number: int) -> bool:
 
 def waiting_on_you(cfg: common.Config, decisions: list, pulls: list, required: frozenset, parked: dict,
                    merged: list, cards: list, flag_errors: dict | None = None, codeowners: tuple = (),
-                   train: tuple | None = None, lane_code: dict | None = None, sdk_missing: str = "") -> list[str]:
+                   train: tuple | None = None, lane_code: dict | None = None, sdk_missing: str = "",
+                   plan_hold: str = "") -> list[str]:
     """The lines a maintainer acts on, short enough for a phone: open decisions (oldest first, with the cards each
     blocks), every parked card whatever the reason (its reason and a link), a park whose label or assignment
     failed, pull requests waiting for a maintainer's approval (`code-owner review: #n (paths)` when the bot approved
@@ -153,6 +154,8 @@ def waiting_on_you(cfg: common.Config, decisions: list, pulls: list, required: f
     open, and a release train held on open cards (`release.train_held`): each one by number and what it is."""
     url = f"https://github.com/{cfg.slug}"
     lines = []
+    if plan_hold:  # the opencode-go plan's meters hold every new session (lunate-lane#119)
+        lines.append(f"  {plan_hold}: no worker or reviewer session starts until it drops")
     if sdk_missing:  # the feeder starts no worker until it is installed (lunate-lane#118)
         lines.append(f"  lane: SDK {sdk_missing} missing — global.json pins it; install it in ~/.dotnet")
     if (lane_code or {}).get("behind"):  # the feeder's last tick: the code cron runs is not what main says
@@ -302,14 +305,14 @@ def compose(cfg: common.Config, cards: list, pulls: list, merged: list, required
             scratch: list | None = None, releasing: str = "", train: tuple | None = None,
             lane_code: dict | None = None, stats_week: list | None = None,
             merged_week: list | None = None, launches: dict | None = None, pushes: dict | None = None,
-            measurements: dict | None = None, sdk_missing: str = "") -> str:
+            measurements: dict | None = None, sdk_missing: str = "", plan_hold: str = "") -> str:
     running = running or {}
     parked = parked or {}
     flight = in_flight(cfg, pulls, running, frozenset(parked))
     lines = [f"Lunate lane — {now:%Y-%m-%d}",
              *([f"Release: {releasing}"] if releasing else []),  # an open `lane.py release`: where it stands
              *waiting_on_you(cfg, decisions or [], pulls, required, parked, merged, cards, flag_errors, codeowners,
-                             train, lane_code, sdk_missing),
+                             train, lane_code, sdk_missing, plan_hold),
              f"{cfg.milestone}: {len(cards)} open issue(s)",
              f"WIP {len(flight)} of {cfg.wip_limit}" + (": " + ", ".join(flight) if flight else "")]
     lines.append(f"Open PRs ({len(pulls)}):" if pulls else "Open PRs: none")
@@ -383,7 +386,8 @@ def tick() -> None:
                       release.status() if release.intent() else "", train_held(cfg), harness.lane_code(),
                       harness.session_stats((now - datetime.timedelta(days=7)).timestamp()),
                       merged_week, launches=harness.launch_info(), pushes=harness.push_info(),
-                      measurements=harness.measurements(), sdk_missing=_sdk_missing())
+                      measurements=harness.measurements(), sdk_missing=_sdk_missing(),
+                      plan_hold=plan_meter.held().get("message", ""))
     latest = common.state_dir("digest") / "latest.md"
     try:
         latest.write_text(message + "\n", encoding="utf-8")

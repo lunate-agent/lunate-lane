@@ -18,7 +18,7 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from scripts import cards, cleanup, common, github, harness, identity, open_pr, parked, release, worker  # noqa: E402
+from scripts import cards, cleanup, common, github, harness, identity, open_pr, parked, plan_meter, release, worker  # noqa: E402
 from scripts.common import LaneError  # noqa: E402
 
 JOB = "feed"
@@ -323,6 +323,7 @@ def tick(dry_run: bool = False) -> None:
         rerun(cfg, p, dry_run)
     # the launches first, in the order they were chosen, then the notes on why nothing else was (#3)
     sdk = sdk_ready(cfg, dry_run) if launches else True  # a worker that cannot build is never started (#118)
+    metered: bool | None = None  # the plan's meters, read once, at the first session due to start (lunate-lane#119)
     for launch in launches:
         what = (f"rework of #{launch.rework_pr} for card #{launch.card} ({launch.reason})" if launch.rework_pr
                 else f"card #{launch.card}")
@@ -388,6 +389,10 @@ def tick(dry_run: bool = False) -> None:
         if not sdk:  # no attempt, no rework round charged: it starts once the SDK is there
             if dry_run:
                 common.log(JOB, f"would not start {what}: the pinned SDK is missing")
+            continue
+        if metered is None:  # a park above starts no session and is never held; a session waits for the plan
+            metered = plan_meter.gate(cfg, JOB, dry_run)
+        if not metered:  # reported once by the gate; nothing is counted, so the card starts as it would have
             continue
         if dry_run:
             common.log(JOB, f"would start {what}")

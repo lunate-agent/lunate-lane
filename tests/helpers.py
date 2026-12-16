@@ -144,7 +144,9 @@ class TempState:
                        # lane.py's check of its venv and the App keys: the state has no keys (test_lane checks it)
                        mock.patch("scripts.lane.environment_problems", return_value=[]),
                        # the feeder's check of the pinned .NET SDK (lunate-lane#118): never the host's install
-                       mock.patch.object(harness, "sdk_missing", return_value="")]
+                       mock.patch.object(harness, "sdk_missing", return_value=""),
+                       # the opencode-go plan's meters (lunate-lane#119): all low, never a real request in a test
+                       mock.patch("scripts.plan_meter.read", return_value=dict.fromkeys(("rolling", "weekly", "monthly"), 1.0))]
         for patch in self._fakes:
             patch.start()
 
