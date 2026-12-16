@@ -44,6 +44,11 @@
     "lunate_sha256": "045cbc329075431251f96c6cc34879f5c35cde50ccf33f6a4cd7e248c0f30581",
     "lunate_max_steps": 2000
   },
+  "plan": {
+    "usage_url": "https://opencode.ai/zen/go/v1/usage",
+    "limit_percent": 90,
+    "reserve_percent": 10
+  },
   "paths": {
     "checkout": "~/dev/lunate",
     "state": "~/.local/state/lunate-lane",

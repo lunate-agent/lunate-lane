@@ -142,7 +142,9 @@ class TempState:
         # the feeder compares the lane's own checkout with origin each tick: never a real fetch in a test
         self._fakes = [*self.github.install(), mock.patch.object(common, "lane_behind", return_value=(0, "a" * 40, "a" * 40)),
                        # lane.py's check of its venv and the App keys: the state has no keys (test_lane checks it)
-                       mock.patch("scripts.lane.environment_problems", return_value=[])]
+                       mock.patch("scripts.lane.environment_problems", return_value=[]),
+                       # the opencode-go plan's meters (lunate-lane#119): all low, never a real request in a test
+                       mock.patch("scripts.plan_meter.read", return_value=dict.fromkeys(("rolling", "weekly", "monthly"), 1.0))]
         for patch in self._fakes:
             patch.start()
 

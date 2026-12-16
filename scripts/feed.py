@@ -18,7 +18,7 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from scripts import cards, cleanup, common, github, harness, identity, open_pr, parked, release, worker  # noqa: E402
+from scripts import cards, cleanup, common, github, harness, identity, open_pr, parked, plan_meter, release, worker  # noqa: E402
 from scripts.common import LaneError  # noqa: E402
 
 JOB = "feed"
@@ -298,6 +298,7 @@ def tick(dry_run: bool = False) -> None:
     for p in reruns:
         rerun(cfg, p, dry_run)
     # the launches first, in the order they were chosen, then the notes on why nothing else was (#3)
+    metered: bool | None = None  # the plan's meters, read once, at the first session due to start (lunate-lane#119)
     for launch in launches:
         what = (f"rework of #{launch.rework_pr} for card #{launch.card} ({launch.reason})" if launch.rework_pr
                 else f"card #{launch.card}")
@@ -359,6 +360,10 @@ def tick(dry_run: bool = False) -> None:
             if harness.park(launch.card, "idle"):
                 worker.park(cfg, launch.card, launch.rework_pr or launch.card, "idle", idle)
             common.log(JOB, f"parked card #{launch.card} after {idle} runs with no new commit")
+            continue
+        if metered is None:  # a park above starts no session and is never held; a session waits for the plan
+            metered = plan_meter.gate(cfg, JOB, dry_run)
+        if not metered:  # reported once by the gate; nothing is counted, so the card starts as it would have
             continue
         if dry_run:
             common.log(JOB, f"would start {what}")
