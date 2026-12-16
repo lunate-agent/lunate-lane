@@ -1666,7 +1666,8 @@ class BuildGateTests(DriveCase):
             worker._run_build(self.cfg, path, scratch, "tests/Lunate.Tui.Tests/Lunate.Tui.Tests.csproj")
         self.assertTrue((scratch / "home" / ".pi" / "settings.json").exists(), "the session's HOME was not reseeded")
 
-    def test_a_project_never_restored_is_not_a_compile_error(self) -> None:
+    def test_a_project_never_restored_is_a_build_that_cannot_run(self) -> None:
+        """NETSDK1004 names a .csproj but is no compile error: the build could not run (lunate-lane#118)."""
         def unrestored(cfg, worktree, scratch, project):
             return 1, (f"{worktree}/tests/Lunate.Tui.Tests/Lunate.Tui.Tests.csproj : error NETSDK1004: Assets file "
                        f"'{worktree}/tests/Lunate.Tui.Tests/obj/project.assets.json' not found. Run a NuGet package "
@@ -1676,25 +1677,109 @@ class BuildGateTests(DriveCase):
         (path / "tests/Lunate.Tui.Tests/X.cs").write_text("x\n")
         git(path, "add", "-A")
         git(path, "-c", "user.email=w@x", "-c", "user.name=w", "commit", "-qm", "x")
-        with mock.patch.object(worker, "_run_build", side_effect=unrestored):
-            self.assertEqual(worker.build_errors(self.cfg, path, self.cfg.state / "scratch" / "issue-850", "worker-850"), [])
-        self.assertIn("could not run (1) — not a compile error", (self.cfg.state / "logs" / "worker-850.log").read_text())
+        with mock.patch.object(worker, "_run_build", side_effect=unrestored), \
+                self.assertRaisesRegex(worker.BuildCannotRun, "lane: build could not run: tests/Lunate.Tui.Tests/"
+                                                              "Lunate.Tui.Tests.csproj \\(1\\): error NETSDK1004"):
+            worker.build_errors(self.cfg, path, self.cfg.state / "scratch" / "issue-850", "worker-850")
+        self.assertIn("could not run (1) — not a compile error: nothing is pushed, a launch failure",
+                      (self.cfg.state / "logs" / "worker-850.log").read_text())
+
+    def test_an_sdk_resolver_error_on_a_project_is_not_sent_back_as_a_compile_error(self) -> None:
+        def resolver(cfg, worktree, scratch, project):
+            return 1, (f"{worktree}/src/Lunate.Tui/Lunate.Tui.csproj : error MSB4236: The SDK 'Microsoft.NET.Sdk' "
+                       "specified could not be found.")
+
+        path = worker.prepare_worktree(self.cfg, 850)
+        (path / "src/Lunate.Tui/X.cs").write_text("x\n")
+        git(path, "add", "-A")
+        git(path, "-c", "user.email=w@x", "-c", "user.name=w", "commit", "-qm", "x")
+        with mock.patch.object(worker, "_run_build", side_effect=resolver), \
+                self.assertRaisesRegex(worker.BuildCannotRun, "MSB4236"):
+            worker.build_errors(self.cfg, path, self.cfg.state / "scratch" / "issue-850", "worker-850")
 
     def test_the_brief_says_to_build_the_test_project(self) -> None:
         text = worker.brief(self.cfg, ISSUE, pathlib.Path("/w"), None, "", True)
         self.assertIn("**Build the test project of any test you add or edit**", text)
 
-    def test_a_build_that_cannot_run_is_logged_and_does_not_hold_the_push(self) -> None:
-        """A restore that never finishes (seen when the build ran in a nested sandbox) is not a compile error."""
+    SDK_NOT_FOUND = ("A compatible .NET SDK was not found.\n\nRequested SDK version: 11.0.101\nglobal.json file: "
+                     "/w/global.json\n\nInstalled SDKs:\n11.0.100 [/Users/x/.dotnet/sdk]\n\nInstall the [11.0.101] .NET "
+                     "SDK or update [/w/global.json] to match an installed SDK.\n")
+
+    def sdk_not_found(self, cfg, worktree, scratch, project):
+        self.builds.append(project)
+        return 145, self.SDK_NOT_FOUND
+
+    def log(self) -> str:
+        return (self.cfg.state / "logs" / "worker-850.log").read_text()
+
+    def test_a_build_that_cannot_run_at_the_first_commit_stops_the_session_as_a_launch_failure(self) -> None:
+        """lunate-lane#118: lunate#1176 pinned SDK 11.0.101 (rollForward disable), the Mini had 11.0.100, and
+        #1190–#1194 were pushed with no local build. A build that cannot run is never a push."""
+        harness.note_attempt(850)  # the feeder charges the idle run before it starts the worker
+        with self.session(), mock.patch.object(worker, "_run_build", side_effect=self.sdk_not_found):
+            self.assertEqual(worker.drive(self.cfg, 850, None), 1)
+        self.assertEqual(len(self.prompts), 1, "no fix round: there is nothing for the worker to fix")
+        self.assertEqual(self.dispatched, [], "nothing opened, nothing pushed")
+        data = harness.attempts(850)
+        self.assertEqual((data["idle_runs"], data["parked"], data["died"], data["launch_failures"]), (0, False, "", 1))
+        reason = harness.launch_info()[850]
+        self.assertTrue(reason.startswith("lane: build could not run: src/Lunate.Tui/Lunate.Tui.csproj (145): "),
+                        reason)
+        self.assertIn("Install the [11.0.101] .NET SDK", reason)
+        self.assertIn("LAUNCH FAILED: the build could not run (1 in a row, cap: 6) — not counted as a run or a rework "
+                      "round, nothing pushed, the worktree is kept", self.log())
+        self.assertNotIn("the push is not held", self.log())
+
+    def test_a_build_that_cannot_run_after_the_session_is_not_pushed(self) -> None:
+        """The gate after the session: a rework that made no new commit still builds its head."""
+        def quiet(cfg, *, worktree, log_path, prompt, **_):  # commits, never ticks
+            self.prompts.append((prompt, None))
+            (worktree / "src/Lunate.Tui/ThemeFile.cs").write_text("class ThemeFile {}\n")
+            git(worktree, "add", "-A")
+            git(worktree, "-c", "user.email=w@x", "-c", "user.name=w", "commit", "-qm", "w")
+            log_path.write_text('{"type":"message_end","message":{"content":[{"type":"text","text":"done"}]}}\n')
+            return harness.Outcome(0, False, 60, False, "issue-850-s1")
+
+        harness.note_attempt(850)
+        with mock.patch.object(harness, "run_session", side_effect=quiet), \
+                mock.patch.object(worker, "_run_build", side_effect=self.sdk_not_found):
+            self.assertEqual(worker.drive(self.cfg, 850, None), 1)
+        self.assertEqual(self.dispatched, [])
+        self.assertEqual(harness.attempts(850)["launch_failures"], 1)
+        self.assertEqual(harness.idle_runs(850), 0)
+        self.assertTrue((self.cfg.state / "worktrees" / "issue-850" / "src/Lunate.Tui/ThemeFile.cs").exists())
+
+    def test_a_hung_restore_is_a_build_that_cannot_run(self) -> None:
+        """A restore that never finishes (seen when the build ran in a nested sandbox): no error line at all."""
         def hung(cfg, worktree, scratch, project):
             return 1, "  Determining projects to restore...\n\nBuild FAILED.\n    0 Warning(s)\n    0 Error(s)\n"
 
+        harness.note_attempt(850)
         with self.session(), mock.patch.object(worker, "_run_build", side_effect=hung):
-            self.assertEqual(worker.drive(self.cfg, 850, None), 0)
-        self.assertEqual(len(self.prompts), 1, "nothing to send back")
-        self.assertEqual(self.dispatched, [False, True])
-        self.assertIn("could not run (1) — not a compile error, so the push is not held for it",
-                      (self.cfg.state / "logs" / "worker-850.log").read_text())
+            self.assertEqual(worker.drive(self.cfg, 850, None), 1)
+        self.assertEqual(self.dispatched, [])
+        self.assertEqual(harness.attempts(850)["launch_failures"], 1)
+
+    def test_at_the_launch_cap_a_card_whose_build_cannot_run_parks_as_launch_failing(self) -> None:
+        def run(cfg, *, worktree, on_tick, **_):  # a new commit each run, then the early open builds it
+            (worktree / "src/Lunate.Tui/ThemeFile.cs").write_text(f"class ThemeFile {{}} // {len(self.builds)}\n")
+            git(worktree, "add", "-A")
+            git(worktree, "-c", "user.email=w@x", "-c", "user.name=w", "commit", "-qm", "w")
+            on_tick()
+
+        for _ in range(harness.cap("launch")):
+            harness.note_attempt(850)
+            with mock.patch.object(harness, "run_session", side_effect=run), \
+                    mock.patch.object(worker, "_run_build", side_effect=self.sdk_not_found):
+                self.assertEqual(worker.drive(self.cfg, 850, None), 1)
+        (why, reason), = harness.parked_info().values()
+        self.assertEqual(why, "launch")
+        self.assertTrue(reason.startswith("lane: build could not run"), reason)
+        self.assertEqual(harness.idle_runs(850), 0)
+        (number, body), = self.comments
+        self.assertEqual(number, 850)
+        self.assertIn("6 launches in a row failed: the lane could not build the branch — launch failing: lane: build "
+                      "could not run", body)
 
 
 class DecisionReworkBriefTests(unittest.TestCase):

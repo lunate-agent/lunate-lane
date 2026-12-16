@@ -275,6 +275,30 @@ def check_lane_code(dry_run: bool) -> None:
         harness.note_lane_code(behind, head, origin)
 
 
+def sdk_ready(cfg: common.Config, dry_run: bool) -> bool:
+    """Whether workers may start: the SDK global.json pins is in `~/.dotnet` (lunate-lane#118). A missing one is
+    logged once — `lane: SDK <v> missing` — and recorded for the digest; its return is logged once too. A pin or
+    an install that cannot be read starts no worker either, and says why every tick."""
+    try:
+        missing = harness.sdk_missing(cfg)
+        reported = harness.sdk_reported()
+    except LaneError as exc:
+        common.log(JOB, f"lane: the pinned .NET SDK could not be checked — no worker starts: {exc}")
+        return False
+    if not missing:
+        if reported:
+            common.log(JOB, f"lane: SDK {reported} is no longer missing — workers start again")
+            if not dry_run:
+                harness.note_sdk_missing("")
+        return True
+    if missing != reported or dry_run:
+        common.log(JOB, f"lane: SDK {missing} missing — global.json on origin/{cfg.base} pins it and "
+                        f"{harness.dotnet_root()} cannot satisfy it; no worker starts until it is installed")
+        if not dry_run:
+            harness.note_sdk_missing(missing)
+    return False
+
+
 def tick(dry_run: bool = False) -> None:
     cfg = common.config()
     check_lane_code(dry_run)
@@ -298,6 +322,7 @@ def tick(dry_run: bool = False) -> None:
     for p in reruns:
         rerun(cfg, p, dry_run)
     # the launches first, in the order they were chosen, then the notes on why nothing else was (#3)
+    sdk = sdk_ready(cfg, dry_run) if launches else True  # a worker that cannot build is never started (#118)
     for launch in launches:
         what = (f"rework of #{launch.rework_pr} for card #{launch.card} ({launch.reason})" if launch.rework_pr
                 else f"card #{launch.card}")
@@ -359,6 +384,10 @@ def tick(dry_run: bool = False) -> None:
             if harness.park(launch.card, "idle"):
                 worker.park(cfg, launch.card, launch.rework_pr or launch.card, "idle", idle)
             common.log(JOB, f"parked card #{launch.card} after {idle} runs with no new commit")
+            continue
+        if not sdk:  # no attempt, no rework round charged: it starts once the SDK is there
+            if dry_run:
+                common.log(JOB, f"would not start {what}: the pinned SDK is missing")
             continue
         if dry_run:
             common.log(JOB, f"would start {what}")
