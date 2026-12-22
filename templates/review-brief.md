@@ -17,14 +17,15 @@ The worktree at {{WORKTREE}} is checked out at that head. The diff against `orig
    report counts, when CI ran them. A red or missing required gate is blocking. Run a test yourself by filter
    (`dotnet test <project> -c Release -nodeReuse:false --filter "FullyQualifiedName~<Class>"`, never the full
    suite) only when you need it to establish a behaviour.
-4. **OpenSpec lifecycle**: a change folder under `openspec/changes/` that the PR adds must be archived in its
-   **last** commit; nothing under `openspec/specs/` may be hand-edited. A behaviour fix with no OpenSpec change
+4. **OpenSpec lifecycle**: a change folder under `openspec/changes/` that the PR adds must be archived once, as the
+   last commit of the round that archived it; fix commits on top of the archive in a later rework round are fine.
+   Reverting an archive commit is a lifecycle violation. Nothing under `openspec/specs/` may be hand-edited. A behaviour fix with no OpenSpec change
    must say why and name the requirement it restores, in the worker's report or its OpenSpec proposal.
    **Compare the delta** with main's spec (`git show origin/{{BASE}}:openspec/specs/<capability>/spec.md`) and
    with the other open pull requests below that change the same capabilities: a requirement this PR changes or
    removes must be one the issue asks to change, and must not contradict another open PR's delta without saying
-   so. A conflict in `openspec/specs/**` resolved by hand (instead of reverting the archive commit, merging
-   `origin/{{BASE}}` and re-archiving) is a lifecycle violation.
+   so. A conflict in `openspec/specs/**` is never resolved by hand, and never by reverting the archive: the worker
+   stops with NEEDS-PERSON instead. A spec conflict resolved by hand is a lifecycle violation.
    A stale `## Purpose` paragraph in a spec is not a finding; mention it as a note at most.
 5. **Changelog**: {{FRAGMENT_CHECK}}
 6. **Scope**: the card's scope is its own **Scope** and **Acceptance** sections (quoted below; without them, what
@@ -48,7 +49,7 @@ The worktree at {{WORKTREE}} is checked out at that head. The diff against `orig
 ## OpenSpec neighbours
 
 {{SPEC_NEIGHBOURS}}
-
+{{ARCHIVE_CHURN}}
 ## The worker's report
 
 {{WORKER_REPORT}}
@@ -75,8 +76,9 @@ finish the review before you run it.
 - a fragment bullet that is not a release note: one that addresses the reviewer, describes the process
   (triage, rework, a response to a review, CI history) or claims an acceptance check's status (Changelog,
   above);
-- an OpenSpec lifecycle violation (a hand-edited spec, an archive that is not last, a delta that contradicts
-  main's spec or another open PR unannounced, a spec conflict resolved by hand).
+- an OpenSpec lifecycle violation (a hand-edited spec, an archive that is not the last commit of the round that
+  made it, a reverted archive, a delta that contradicts main's spec or another open PR unannounced, a spec
+  conflict resolved by hand).
 
 **Check the committed change and the worker's report, never the pull request's description or the card's
 comments.** The worker can edit no description and read no card comment, so neither is evidence and neither is a

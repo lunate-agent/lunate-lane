@@ -424,9 +424,12 @@ hold, and so does a worker run already started. `lane.py rereview`, a maintainer
    reverses #1035's rule for measured runs only (#1035 is why any other check deferred to a maintainer is still a
    request for changes): a flagged check is never turned into one (`review.deferred_acceptance`). The lane keeps an
    approval's flags (`<state>/measurements/<pr>.json`, replaced by the next approval) and the digest lists them under
-   "Measurements to run" once the pull request has merged, for the maintainer to run (`wall_e_eval.py`). The worker's brief says a conflict in
-   `openspec/specs/**` is resolved by reverting the archive commit, merging `origin/main` and re-archiving, never
-   by hand. The
+   "Measurements to run" once the pull request has merged, for the maintainer to run (`wall_e_eval.py`). The worker's brief says to archive the
+   OpenSpec change once, as the last commit of the round it expects to be approved, and never to revert an archive
+   (lunate-lane#123: #1175 and #1206 reverted and re-archived every rework round, ~96 files a round); a conflict
+   in `openspec/specs/**` after the archive stops the worker with `NEEDS-PERSON`, never resolved by hand. The brief
+   carries a non-blocking note when the pull request archives the same change in more than one commit
+   (`review.archive_churn`). The
    session writes its review as Markdown and hands it in with `scripts/verdict.py --event …` (run with the system
    python: the lane's venv is outside the reviewer's sandbox), which writes `verdict.json` once and atomically —
    a temporary file, then a no-clobber link — and refuses a second verdict, logged by the review job as an
@@ -474,7 +477,7 @@ hold, and so does a worker run already started. `lane.py rereview`, a maintainer
 | `scripts/dispatch_card.py` | A card becomes (or reuses) its pull request: reads the issue, checks the branch, writes the body: `Closes #n` and a link to the card, no card copy. |
 | `scripts/open_pr.py` | Pushes and opens a pull request as `lunate-worker`, optionally arms auto-merge, comments as the worker. |
 | `scripts/identity.py` | Mints installation tokens for either App. |
-| `templates/worker-brief.md` | The worker's fixed brief: OpenSpec lifecycle, archive last, the changelog fragment (a release card — title starting `chore(release)` — may edit `CHANGELOG.md` and needs none), run only the named tests, and `NEEDS-PERSON` to stop for a person. |
+| `templates/worker-brief.md` | The worker's fixed brief: OpenSpec lifecycle, archive once and never revert it, the changelog fragment (a release card — title starting `chore(release)` — may edit `CHANGELOG.md` and needs none), run only the named tests, and `NEEDS-PERSON` to stop for a person. |
 | `templates/review-brief.md` | The reviewer's brief and the verdict file format. A release pull request (`release/<version>` branch or `chore(release)` title) may edit `CHANGELOG.md` without a fragment; a check no pull request can evidence gets `NEEDS-PERSON` (an approval carrying it is posted as a request for changes). Who opens and merges release pull requests is not decided yet. |
 
 ## Configuration

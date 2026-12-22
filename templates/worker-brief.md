@@ -50,16 +50,22 @@ ends), read each of those specs' `### Requirement:` and `#### Scenario:` entries
 every one: a test that covers it, or a `file:line` that meets it. One you cannot meet is
 **not met** in your report, never left out.
 
-**The archive is the last commit.** `openspec archive <change> --yes` is the final commit on the branch, after
-the code is done and verified — nothing follows it, not a formatting run, not a test fix. Before it, run
-`openspec validate --all --strict`.
+**Archive the change once, and never revert an archive.** Run `openspec archive <change> --yes` only in the round
+you expect to be approved, as that round's last commit, after the code is done and verified: nothing follows it
+in that round, not a formatting run, not a test fix. Before it, run `openspec validate --all --strict`. Until
+that round the change stays unarchived under `openspec/changes/<change>/`. Never `git revert` an archive commit
+and never archive the same change a second time: each revert and re-archive moves the whole change out and back
+in, and the round's diff balloons (#1175 and #1206 reached ~96 files). If the reviewer requests changes after
+the archive, make the fixes as new commits on top of it.
 
 If the card does not change behaviour (a cleanup, docs or CI change), it needs no OpenSpec change: say why in
 your final report.
 
-**A conflict in `openspec/specs/**` is never resolved by hand.** Revert the archive commit (`git revert
-<archive commit>`), merge `origin/{{BASE}}` (`git merge origin/{{BASE}}`), then re-archive
-(`openspec archive <change> --yes`) as the last commit again.
+**A conflict in `openspec/specs/**` is never resolved by hand.** Before the archive the branch has not touched
+`openspec/specs/`, so merging `origin/{{BASE}}` (`git merge origin/{{BASE}}`) cannot conflict there. After the
+archive, a conflict in `openspec/specs/**` is not yours to resolve: do not revert the archive and do not edit the
+spec. Abort the merge (`git merge --abort`) and end your report with `NEEDS-PERSON: spec conflict after the
+archive in openspec/specs/<capability>/spec.md` naming every conflicting spec.
 
 **Intent first.** Before you write code, run the grill-me skill (`.agents/skills/grill-me`) against the card on
 your own: list the questions it would ask about the card's intent, and answer each yourself from the issue, the

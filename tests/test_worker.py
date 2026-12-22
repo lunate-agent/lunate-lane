@@ -388,7 +388,7 @@ class BriefTests(unittest.TestCase):
         text = worker.brief(self.cfg, ISSUE, pathlib.Path("/w"), None, "", True)
         self.assertIn("$LANE_PR_FILE", text)
         self.assertIn("changes/<the pull request number>.md", text)
-        self.assertIn("The archive is the last commit", text)
+        self.assertIn("Archive the change once, and never revert an archive.", text)
         self.assertIn("never the full suite", text)
         self.assertIn(ISSUE["body"], text)
 
@@ -430,7 +430,15 @@ class BriefTests(unittest.TestCase):
     def test_the_brief_carries_the_spec_conflict_rule_and_asks_for_intent_decisions(self) -> None:
         text = worker.brief(self.cfg, ISSUE, pathlib.Path("/w"), None, "", True)
         self.assertIn("is never resolved by hand", text)
-        self.assertIn("git revert", text)
+        # lunate-lane#123: archive once, in the round expected to be approved; never revert an archive
+        self.assertIn("only in the round\nyou expect to be approved, as that round's last commit", text)
+        self.assertIn("Never `git revert` an archive commit", text)
+        self.assertIn("make the fixes as new commits on top of it", text)
+        self.assertNotIn("Revert the archive commit", text)
+        self.assertNotIn("then re-archive", text)
+        # a spec conflict after the archive stops the worker with NEEDS-PERSON instead
+        self.assertIn("After the\narchive, a conflict in `openspec/specs/**` is not yours to resolve", text)
+        self.assertIn("NEEDS-PERSON: spec conflict after the\narchive", text)
         self.assertIn("git merge origin/main", text)
         self.assertIn("openspec archive <change> --yes", text)
         self.assertIn("grill-me", text)

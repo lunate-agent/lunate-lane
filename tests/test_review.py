@@ -11,7 +11,7 @@ from unittest import mock
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from scripts import common, dispatch_card, github, harness, identity, review  # noqa: E402
 from scripts.common import LaneError  # noqa: E402
-from tests.helpers import REQUIRED, TempState, pull  # noqa: E402
+from tests.helpers import REQUIRED, TempState, git, origin_and_clone, pull  # noqa: E402
 from tests.helpers import review as a_review  # noqa: E402
 
 
@@ -308,14 +308,24 @@ class BriefTests(unittest.TestCase):
     def test_the_review_brief_carries_the_spec_comparison_the_neighbours_and_the_intent_decisions(self) -> None:
         text = common.render("review-brief.md", PR="6", REPO="o/r", TITLE="t", HEAD="abc", WORKTREE="/w",
                              BASE="main", DIFF_FILE="/d", FRAGMENT_CHECK="f", BODY_FILE="/b", VERDICT_CMD="/c", CARD="9", CARD_DECISIONS="",
-                             SPEC_NEIGHBOURS="NEIGHBOURS-HERE", WORKER_REPORT="REPORT-HERE", BODY="b", SCOPE="SCOPE-HERE",
+                             SPEC_NEIGHBOURS="NEIGHBOURS-HERE", ARCHIVE_CHURN="CHURN-HERE", WORKER_REPORT="REPORT-HERE", BODY="b",
+                             SCOPE="SCOPE-HERE",
                              DECISIONS="## Decisions this card waited on (verbatim)\n\nDecision: DECIDED-HERE\n")
         self.assertIn("git show origin/main:openspec/specs/<capability>/spec.md", text)
         self.assertLess(text.index("Decision: DECIDED-HERE"), text.index("## The issue (#9)"))
         self.assertIn("NEIGHBOURS-HERE", text)
         self.assertIn("REPORT-HERE", text)
         self.assertIn("**Intent decisions**", text)
-        self.assertIn("reverting the archive commit", text)
+        self.assertIn("CHURN-HERE", text)
+        self.assertLess(text.index("NEIGHBOURS-HERE"), text.index("CHURN-HERE"))
+        # lunate-lane#123: an archive is made once and never reverted; fixes after it in a later round are fine
+        self.assertNotIn("reverting the archive commit", text)
+        self.assertIn("Reverting an archive commit is a lifecycle violation", text)
+        self.assertIn("fix commits on top of the archive in a later rework round are fine", text)
+        verdict = text[text.index("## Your verdict"):]
+        self.assertIn("a reverted archive", verdict)
+        self.assertIn("an archive that is not the last commit of the round that\n  made it", verdict)
+        self.assertIn("never by reverting the archive: the worker\n   stops with NEEDS-PERSON", text)
 
 
 class ErrorTypeTests(unittest.TestCase):
@@ -328,6 +338,106 @@ class ErrorTypeTests(unittest.TestCase):
         for error in (dispatch_card.CardError, open_pr.OpenPrError, identity.IdentityError):
             with self.subTest(error=error.__name__):
                 self.assertTrue(issubclass(error, LaneError))
+
+
+class ArchiveChurnTests(unittest.TestCase):
+    """lunate-lane#123: #1175 and #1206 reverted and re-archived their OpenSpec change every rework round."""
+
+    ARCHIVED = "openspec/changes/archive/{date}-{change}/{name}"
+
+    def archive(self, sha, change, date="2026-12-20", status="A"):
+        return (sha, [(status, self.ARCHIVED.format(date=date, change=change, name=name))
+                      for name in ("proposal.md", "tasks.md", "specs/agent-loop/spec.md")])
+
+    def test_one_archive_commit_gets_no_note(self) -> None:
+        self.assertEqual(review.archive_churn([self.archive("aaa1111", "loop-retry")]), "")
+
+    def test_an_archive_reverted_and_made_again_is_noted_with_both_commits(self) -> None:
+        commits = [self.archive("ccc3333", "loop-retry", date="2026-12-21"),  # newest first, as git log gives them
+                   self.archive("bbb2222", "loop-retry", status="D"),  # the revert
+                   ("abc0000", [("M", "src/Loop.cs")]),
+                   self.archive("aaa1111", "loop-retry")]
+        note = review.archive_churn(commits)
+        self.assertIn("**Archive churn**", note)
+        self.assertIn("- `loop-retry`: archived in `aaa1111`, `ccc3333`", note)
+        self.assertNotIn("bbb2222", note)
+        self.assertIn("**Non-blocking**", note)
+
+    def test_two_changes_archived_once_each_get_no_note(self) -> None:
+        self.assertEqual(review.archive_churn([self.archive("bbb2222", "docs-paths"),
+                                               self.archive("aaa1111", "loop-retry")]), "")
+
+    def test_no_archive_gets_no_note(self) -> None:
+        self.assertEqual(review.archive_churn([]), "")
+        self.assertEqual(review.archive_churn([("abc0000", [("A", "openspec/changes/loop-retry/proposal.md")])]), "")
+
+    def test_the_log_parses_into_commits(self) -> None:
+        log = ("\0ccc3333\n\nA\topenspec/changes/archive/2026-12-21-x/proposal.md\n"
+               "\0bbb2222\n\nD\topenspec/changes/archive/2026-12-20-x/proposal.md\n\0abc0000\n")
+        self.assertEqual(review.archive_commits(log), [
+            ("ccc3333", [("A", "openspec/changes/archive/2026-12-21-x/proposal.md")]),
+            ("bbb2222", [("D", "openspec/changes/archive/2026-12-20-x/proposal.md")]),
+            ("abc0000", [])])
+        self.assertEqual(review.archive_commits(""), [])
+
+
+class ArchiveChurnBriefTests(unittest.TestCase):
+    """The note reaches the rendered brief from the pull request's real history."""
+
+    def setUp(self) -> None:
+        self.state = TempState()
+        self.addCleanup(self.state.close)
+        self.cfg = self.state.cfg
+        _, self.clone = origin_and_clone(self.state.root)
+        out = mock.patch("sys.stdout", new=io.StringIO())
+        out.start()
+        self.addCleanup(out.stop)
+
+    def commit(self, message: str) -> None:
+        git(self.clone, "add", "-A")
+        git(self.clone, "commit", "-q", "-m", message)
+
+    def brief_for(self, *steps: str) -> str:
+        change, archived = self.clone / "openspec/changes/loop-retry", self.clone / "openspec/changes/archive"
+        git(self.clone, "checkout", "-q", "-b", "wt/9")
+        change.mkdir(parents=True)
+        (change / "proposal.md").write_text("why\n")
+        self.commit("propose")
+        for i, step in enumerate(steps):
+            if step == "archive":
+                (archived / f"2026-12-2{i}-loop-retry").parent.mkdir(parents=True, exist_ok=True)
+                change.rename(archived / f"2026-12-2{i}-loop-retry")
+                self.commit("archive")
+            elif step == "revert":
+                git(self.clone, "revert", "--no-edit", "HEAD")
+        git(self.clone, "push", "-q", "origin", "wt/9")
+        head = git(self.clone, "rev-parse", "HEAD")
+        prompts = []
+
+        def session(cfg, *, prompt, log_path, on_start, **_):
+            prompts.append(prompt)
+            on_start(4242, "review-5-x")
+            log_path.write_text("")
+            return harness.Outcome(0, False, 1, False)
+
+        with mock.patch.object(harness, "run_session", side_effect=session), \
+                mock.patch.object(review.dispatch_card, "card", return_value={"body": "b"}), \
+                mock.patch.object(github, "worker_report", return_value=""), \
+                mock.patch.object(github, "decisions_for", return_value=[]), \
+                mock.patch.object(github, "open_pulls", return_value=[]):
+            with self.assertRaisesRegex(review.ReviewError, "wrote no verdict"):
+                review.run_review(self.cfg, pull(5, 9, head=head, branch="wt/9"))
+        return prompts[0]
+
+    def test_a_reverted_and_remade_archive_is_noted_in_the_brief(self) -> None:
+        text = self.brief_for("archive", "revert", "archive")
+        self.assertIn("**Archive churn**", text)
+        self.assertIn("- `loop-retry`: archived in `", text)
+        self.assertLess(text.index("## OpenSpec neighbours"), text.index("**Archive churn**"))
+        self.assertLess(text.index("**Archive churn**"), text.index("## The worker's report"))
+
+    def test_a_single_archive_leaves_the_brief_without_a_note(self) -> None:
+        self.assertNotIn("Archive churn", self.brief_for("archive"))
 
 
 if __name__ == "__main__":
@@ -511,7 +621,7 @@ class CardDecisionsTests(unittest.TestCase):
     def render(self, body):
         names = {"PR": "848", "REPO": "o/r", "TITLE": "t", "HEAD": "3a0b97ab1", "WORKTREE": "/w", "BASE": "main",
                  "DIFF_FILE": "/d", "FRAGMENT_CHECK": "f", "BODY_FILE": "/b", "VERDICT_CMD": "/c", "CARD": "809",
-                 "SPEC_NEIGHBOURS": "", "WORKER_REPORT": "", "SCOPE": "", "DECISIONS": "", "BODY": body,
+                 "SPEC_NEIGHBOURS": "", "ARCHIVE_CHURN": "", "WORKER_REPORT": "", "SCOPE": "", "DECISIONS": "", "BODY": body,
                  "CARD_DECISIONS": review.card_decisions(body)}
         return common.render("review-brief.md", **names)
 
