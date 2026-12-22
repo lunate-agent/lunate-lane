@@ -283,7 +283,9 @@ hold, and so does a worker run already started. `lane.py rereview`, a maintainer
      working directory deleted under its process still counts (#1111's overlay server, working in
      `scratch/issue-1111/ovl/work`, outlived its card). A scratch directory is made `u+rwx` throughout before
      it is removed — inside it only: no symlink in it is followed or changed — so a folder a session's test left
-     unreadable no longer stops the clean-up (`scratch/issue-1164/enumcheck-dir2/packages`, Errno 13, 13 Dec). One that survives, or a process list `lsof`
+     unreadable no longer stops the clean-up (`scratch/issue-1164/enumcheck-dir2/packages`, Errno 13, 13 Dec). The process list comes from `lsof -b`, which makes
+     no kernel call that can block: a stale `hard` NFS mount on the host made every plain `lsof` take ~20 s and could hang it
+     for good (lunate-lane#124). One that survives, or a process list `lsof`
      cannot read, keeps that worktree — named in the log and under "Kept by cleanup" (a review's keeps its record,
      and is tried again next tick) — while the rest of the tick goes on: other cards are still tidied, launched and
      reviewed, the release step still runs. Only that clean-up step fails, by name, at the end. A card that fails the check
@@ -598,6 +600,9 @@ Every decision has a unit test without network: ordering, pins, WIP and area lim
 review skipping, the re-check before posting, and the error paths (a failed read stops the decision). The
 worker tests use real temporary git repositories. `tests/test_identity.py` is the one live test: it mints a token
 for each App and makes one harmless read, and skips when `app.json` is absent.
+
+Every test runs under a timeout (`tests/__init__.py`): one that runs longer than `LANE_TEST_TIMEOUT` seconds
+(default 120; `0` turns it off) fails with a traceback of where it was stuck, and the run goes on (lunate-lane#124).
 
 Each cron job also has a safe manual mode: `scripts/feed.py --dry-run` and `scripts/review.py --dry-run` say what
 they would start, and start nothing.
