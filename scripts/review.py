@@ -346,12 +346,15 @@ def run_review(cfg: common.Config, p: github.Pull) -> tuple[str, str, str]:
         fragments = fragment_check(p, bool(common.git(repo, "ls-tree", "--name-only", f"origin/{cfg.base}", "--",
                                                       "changes")))
         others = github.open_pulls(cfg)
+        churn = archive_churn(archive_commits(common.git(repo, *ARCHIVE_LOG_ARGS, f"origin/{cfg.base}..{p.head}",
+                                                         "--", "openspec/changes/archive/")))
         report = github.worker_report(cfg, p.number) or "(the worker posted no session report on this pull request)"
         prompt = common.render("review-brief.md", PR=str(p.number), REPO=cfg.slug, TITLE=p.title, HEAD=p.head[:9],
                                WORKTREE=str(worktree), BASE=cfg.base, DIFF_FILE=str(diff_file),
                                FRAGMENT_CHECK=fragments, BODY_FILE=str(body_file),
                                VERDICT_CMD=verdict_command(verdict_file, body_file), CARD=str(p.card),
-                               SPEC_NEIGHBOURS=spec_neighbours(p, others), WORKER_REPORT=report,
+                               SPEC_NEIGHBOURS=spec_neighbours(p, others), ARCHIVE_CHURN=churn,
+                               WORKER_REPORT=report,
                                SCOPE=scope_context(p, cfg.area_prefix, issue.get("body") or "", others),
                                DECISIONS=github.decisions_section(github.decisions_for(cfg, p.card)),
                                CARD_DECISIONS=card_decisions(issue.get("body") or ""),
@@ -418,6 +421,45 @@ def spec_neighbours(p: github.Pull, others) -> str:
     if len(lines) == 1:
         lines.append("No other open pull request changes these capabilities.")
     return "\n".join(lines)
+
+
+# openspec/changes/archive/<YYYY-MM-DD>-<change>/proposal.md, the file every archive of a change adds
+ARCHIVED_PROPOSAL = re.compile(r"^openspec/changes/archive/\d{4}-\d{2}-\d{2}-([^/]+)/proposal\.md$")
+ARCHIVE_LOG_ARGS = ("log", "--no-renames", "--name-status", "--format=%x00%h")
+
+
+def archive_commits(log: str) -> list[tuple[str, list[tuple[str, str]]]]:
+    """`git log` output in `ARCHIVE_LOG_ARGS`' format, as (short sha, [(status, path)]) per commit, newest first."""
+    commits = []
+    for chunk in log.split("\0")[1:]:
+        lines = [line for line in chunk.splitlines() if line.strip()]
+        if not lines:
+            continue
+        files = [tuple(line.split("\t", 1)) for line in lines[1:] if "\t" in line]
+        commits.append((lines[0].strip(), [(status.strip(), path.strip()) for status, path in files]))
+    return commits
+
+
+def archive_churn(commits) -> str:
+    """A note for the review brief when the pull request archives the same OpenSpec change in more than one commit
+    (lunate-lane#123: #1175 and #1206 reverted and re-archived every rework round, ~96 files a round), or ''.
+    `commits` is `archive_commits`' list; a commit that adds the change's archived `proposal.md` is an archive of
+    it, whatever its date prefix."""
+    archives: dict[str, list[str]] = {}
+    for sha, files in reversed(list(commits)):  # oldest first
+        for status, path in files:
+            match = ARCHIVED_PROPOSAL.match(path)
+            if status.startswith("A") and match and sha not in archives.setdefault(match.group(1), []):
+                archives[match.group(1)].append(sha)
+    churned = {change: shas for change, shas in archives.items() if len(shas) > 1}
+    if not churned:
+        return ""
+    lines = ["", "**Archive churn**: this pull request archives the same OpenSpec change more than once. A change is "
+             "archived once and an archive is never reverted. Note it under **Non-blocking** as an OpenSpec lifecycle "
+             "note; on its own it is not blocking."]
+    for change in sorted(churned):
+        lines.append(f"- `{change}`: archived in " + ", ".join(f"`{sha}`" for sha in churned[change]))
+    return "\n".join(lines) + "\n"
 
 
 PROCESS_LABELS = ("area/process", "kind/process")
