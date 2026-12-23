@@ -350,11 +350,86 @@ RUN_ID = re.compile(r"/actions/runs/(\d+)/")
 STARTED = frozenset({"success", "failure"})  # a step that concluded so ran on a runner
 
 
-def capacity_legs(cfg: common.Config, check_run: dict) -> tuple:
+JOB_HEADER = re.compile(r"^  ([A-Za-z_][\w-]*):\s*(?:#.*)?$")
+JOB_KEY = re.compile(r"^    (name|needs):\s*(.*?)\s*(?:#.*)?$")
+LIST_ITEM = re.compile(r"^      - +([\w-]+)\s*(?:#.*)?$")
+
+
+def workflow_jobs(text: str) -> dict[str, tuple[str, tuple]]:
+    """job id -> (its `name:`, or the id when it has none; its `needs:`) for every job under a workflow's `jobs:`.
+    A reader for just these two keys (the lane has no YAML library): `needs:` inline (`[a, b]`), a single value, or
+    a `- a` block list. Anything it cannot read is left out, never guessed."""
+    jobs: dict[str, list] = {}
+    inside, current, block = False, None, False
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line.startswith(" "):
+            inside, current = line.rstrip().split("#")[0].strip() == "jobs:", None
+            continue
+        if not inside:
+            continue
+        header = JOB_HEADER.match(line)
+        if header:
+            current, block = header.group(1), False
+            jobs[current] = [current, ()]
+            continue
+        if current is None:
+            continue
+        item = LIST_ITEM.match(line)
+        if block and item:
+            jobs[current][1] += (item.group(1),)
+            continue
+        block = False
+        key = JOB_KEY.match(line)
+        if not key:
+            continue
+        value = key.group(2).strip().strip("'\"")
+        if key.group(1) == "name" and value:
+            jobs[current][0] = value
+        elif key.group(1) == "needs":
+            if value.startswith("["):
+                jobs[current][1] = tuple(n.strip().strip("'\"") for n in value.strip("[]").split(",") if n.strip())
+            elif value:
+                jobs[current][1] = (value,)
+            else:
+                block = True
+    return {job: (name, tuple(needs)) for job, (name, needs) in jobs.items()}
+
+
+def _shown_as(name: str, shown: str) -> bool:
+    """Whether a job the API shows as `shown` is the workflow job named `name`: the same name, or — for a name with
+    `${{ }}` in it, or a matrix job with none — the static part before it as a prefix (`verify (` for
+    `verify (macos-latest, 1/2)`)."""
+    if "${{" in name:
+        static = name.split("${{", 1)[0]
+        return bool(static.strip()) and shown.startswith(static)
+    return shown == name or shown.startswith(name + " (")
+
+
+def not_aggregated(cfg: common.Config, run_id: str, sha: str) -> tuple:
+    """The `name:`s of the workflow jobs `ci-ok` does not wait for (lunate-lane#129: `red-main-issue`, which files the
+    red-main card after the legs, failed at a step on main's 23ad473c8 and turned a capacity red into FAILED). Read
+    from the run's workflow file at `sha`; () when it, or `ci-ok`'s `needs:`, cannot be read — every job counts."""
+    try:
+        path = str(_api(f"repos/{cfg.slug}/actions/runs/{run_id}").get("path") or "").split("@", 1)[0]
+        text = common.git(cfg.checkout, "show", f"{sha}:{path}") if path else ""
+    except common.LaneError:
+        return ()
+    jobs = workflow_jobs(text)
+    aggregate = [job for job, (name, _) in jobs.items() if cfg.aggregate_check in (job, name)]
+    if len(aggregate) != 1 or not jobs[aggregate[0]][1]:
+        return ()
+    needs = set(jobs[aggregate[0]][1])
+    return tuple(name for job, (name, _) in jobs.items() if job not in needs and job != aggregate[0])
+
+
+def capacity_legs(cfg: common.Config, check_run: dict, sha: str = "") -> tuple:
     """The legs of a failed `ci-ok`'s workflow run, when its red is only runner capacity (lunate-lane#127: main at
     23ad473c8, macOS `perf` and `verify` legs cancelled with 0 steps, 2026-12-23): `ci-ok` failed only at its
-    aggregating step, and every other job that did not pass was cancelled before a step ran. Else () — a real red,
-    and so is anything unread (no run id, a failed read)."""
+    aggregating step, and every other job it waits for that did not pass was cancelled before a step ran. A job
+    `ci-ok` does not need (`not_aggregated`) does not count. Else () — a real red, and so is anything unread (no
+    run id, a failed read)."""
     match = RUN_ID.search(str(check_run.get("details_url") or check_run.get("html_url") or ""))
     if not match:
         return ()
@@ -362,10 +437,13 @@ def capacity_legs(cfg: common.Config, check_run: dict) -> tuple:
         jobs = _api(f"repos/{cfg.slug}/actions/runs/{match.group(1)}/jobs?filter=latest&per_page=100").get("jobs")
     except common.LaneError:
         return ()
+    outside = not_aggregated(cfg, match.group(1), sha) if sha else ()
     legs = []
     for job in jobs or []:
         conclusion, steps = job.get("conclusion"), job.get("steps") or []
         if conclusion in ("success", "skipped", "neutral"):
+            continue
+        if job.get("name") != cfg.aggregate_check and any(_shown_as(n, str(job.get("name") or "")) for n in outside):
             continue
         if job.get("name") == cfg.aggregate_check:
             failed = {s.get("name") for s in steps if s.get("conclusion") == "failure"}
@@ -619,7 +697,7 @@ def step_preflight(cfg: common.Config, v: Version, data: dict) -> str | None:
     if state == "pending":
         return f"{cfg.aggregate_check} is still running on {cfg.base} at {sha[:9]}"
     if state != "green":
-        legs = capacity_legs(cfg, check_run) if state == "failing" else ()
+        legs = capacity_legs(cfg, check_run, sha) if state == "failing" else ()
         if legs:
             raise MainRed(f"{cfg.base} red: {CAPACITY} at {sha[:9]} ({', '.join(legs)} cancelled before a step)",
                           sha, CAPACITY, legs)

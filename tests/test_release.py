@@ -264,6 +264,104 @@ class MainRedTests(ReleaseCase):
                 release.advance(self.cfg)
 
 
+
+# the shape of lunate's .github/workflows/ci.yml on 2026-12-23: ci-ok does not wait for red-main-issue
+CI_YML = """name: CI
+on:
+  push:
+    branches: [main]
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+  verify:
+    name: verify (${{ matrix.os }}, ${{ matrix.shard }}/${{ matrix.shard_count }})
+    needs: plan
+  perf:
+    name: perf (${{ matrix.os }})
+    needs: plan
+  red-main-issue:
+    name: red-main-issue
+    needs: [plan, verify, perf]
+    if: always()
+  ci-ok:
+    name: ci-ok
+    needs: [plan, verify, perf]  # every required job
+    if: always()
+"""
+RED_MAIN_ISSUE = {"name": "red-main-issue", "conclusion": "failure",  # job 158788711889, attempt 5
+                  "steps": [{"name": "Set up job", "conclusion": "success"}, {"name": "Checkout", "conclusion": "success"},
+                            {"name": "Read the run's jobs", "conclusion": "failure"}]}
+
+
+class CiOkNeedsTests(MainRedTests):
+    """lunate-lane#129: only the jobs ci-ok waits for decide whether a red main is runner capacity. It runs every
+    MainRedTests test again with attempt 5's failing red-main-issue beside the legs, which ci-ok does not need."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.jobs.append(dict(RED_MAIN_ISSUE))
+        self.workflow = CI_YML
+
+        def git(repo, *args, **_):
+            if args[:1] == ("show",):
+                if self.workflow is None:
+                    raise common.GitError("fatal: path not in the tree")
+                self.shown = args[1]
+                return self.workflow
+            return git_mock.return_value  # the head `red_at` set: every #127 test runs again with red-main-issue red
+
+        git_mock = common.git
+
+        common.git.side_effect = git
+
+        def runs(path):
+            return {"jobs": self.jobs} if "/jobs" in path else {"path": ".github/workflows/ci.yml"}
+
+        self.routes["repos/lunate-agent/lunate/actions/runs/"] = runs
+
+    def cause(self) -> str:
+        with self.assertRaises(release.MainRed) as caught:
+            self.run_step()
+        return caught.exception.cause
+
+    def test_a_failing_job_ci_ok_does_not_need_is_not_counted(self) -> None:
+        self.assertEqual(self.cause(), "runner capacity")
+        self.assertEqual(self.shown, f"{HEAD_A}:.github/workflows/ci.yml")  # the workflow as it is at the head
+
+    def test_a_failing_job_ci_ok_needs_is_still_a_real_red(self) -> None:
+        self.jobs[2].update(conclusion="failure", steps=[{"name": "Test", "conclusion": "failure"}])
+        self.assertEqual(self.cause(), "ci-ok failing")
+
+    def test_a_failing_job_in_no_workflow_job_still_counts(self) -> None:
+        self.jobs.append({"name": "surprise", "conclusion": "failure", "steps": [{"name": "x", "conclusion": "failure"}]})
+        self.assertEqual(self.cause(), "ci-ok failing")
+
+    def test_an_unreadable_workflow_counts_every_job(self) -> None:
+        for name, workflow in (("no file", None), ("no ci-ok job", CI_YML.replace("  ci-ok:", "  gate:").replace(
+                "name: ci-ok", "name: gate")), ("no needs", CI_YML.replace("    needs: [plan, verify, perf]  # every", "    # every"))):
+            with self.subTest(name):
+                self.workflow = workflow
+                self.assertEqual(self.cause(), "ci-ok failing")
+
+
+class WorkflowReaderTests(unittest.TestCase):
+    def test_needs_inline_single_and_block_and_names_with_expressions(self) -> None:
+        text = ("on: push\njobs:\n  a:\n    runs-on: x\n  b:\n    name: b (${{ matrix.os }})\n    needs: a\n"
+                "  c:\n    needs:\n      - a\n      - b   # both\n    steps:\n      - run: echo\n"
+                "  d:\n    name: 'Dee'\n    needs: [a, 'b', c]\nafter:\n  e:\n    needs: a\n")
+        self.assertEqual(release.workflow_jobs(text), {"a": ("a", ()), "b": ("b (${{ matrix.os }})", ("a",)),
+                                                       "c": ("c", ("a", "b")), "d": ("Dee", ("a", "b", "c"))})
+
+    def test_a_job_is_matched_by_its_name_or_its_static_prefix(self) -> None:
+        self.assertTrue(release._shown_as("red-main-issue", "red-main-issue"))
+        self.assertFalse(release._shown_as("red-main-issue", "red-main-issue-2"))
+        self.assertTrue(release._shown_as("verify (${{ matrix.os }})", "verify (macos-latest)"))
+        self.assertFalse(release._shown_as("verify (${{ matrix.os }})", "verify-docs"))
+        self.assertTrue(release._shown_as("build", "build (ubuntu, 1)"))  # a matrix job with no name
+        self.assertFalse(release._shown_as("${{ matrix.name }}", "anything"))  # no static part: no match
+
+
 class GateTests(ReleaseCase):
     """The one human gate: only the maintainer's approval at the head lands the release pull request."""
 

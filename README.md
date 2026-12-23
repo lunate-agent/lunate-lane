@@ -548,6 +548,9 @@ fails with it, and the digest's first line says it.
    release's `main_red`, and a repeat logs nothing and fails nothing. When every leg that did not pass was
    cancelled before a step ran and `ci-ok` failed only at its aggregating step, the tick logs `main red: runner
    capacity at <sha> (<legs> cancelled before a step)` and does not fail; any other red fails the tick once.
+   Only the jobs `ci-ok` waits for count (lunate-lane#129): the lane reads `ci-ok`'s `needs:` from the run's
+   workflow file at main's head, so a failing job outside it (`red-main-issue`, which files the red-main card)
+   does not make a capacity red real; a workflow it cannot read counts every job.
    `lane.py release` and the status line still say it every time.
 2. **pr**: `release/<version>`, `chore(release): <version>`, by `lunate-worker`. `changelog-assemble --release
    <version>` and `--check` run in the session sandbox on a fresh worktree. The result may change only
