@@ -78,6 +78,22 @@ class Blocked(LaneError):
     """The release cannot go on without a person: said by name, every tick, until it is fixed."""
 
 
+class MainRed(Blocked):
+    """Main's `ci-ok` is not green at its head (the preflight). `cause` is `runner capacity` when every leg that did
+    not pass was cancelled before a step ran (lunate-lane#127), else what `ci-ok` says; `legs` names those legs."""
+
+    def __init__(self, message: str, sha: str, cause: str, legs: tuple = ()) -> None:
+        super().__init__(message)
+        self.sha, self.cause, self.legs = sha, cause, tuple(legs)
+
+    @property
+    def capacity(self) -> bool:
+        return self.cause == CAPACITY
+
+
+CAPACITY = "runner capacity"
+
+
 class Waiting(Exception):
     """A step that cannot act yet, and needs no person: the advance records it as waiting, not blocked."""
 
@@ -314,15 +330,52 @@ def _milestone(cfg: common.Config, title: str) -> dict | None:
     return found[0] if found else None
 
 
-def _ci_ok_on(cfg: common.Config, sha: str) -> str:
+def _ci_ok_run(cfg: common.Config, sha: str) -> tuple[str, dict]:
+    """`ci-ok`'s state on `sha` — green, failing, pending or missing — and its latest check run ({} when none)."""
     runs = _api(f"repos/{cfg.slug}/commits/{sha}/check-runs?check_name={cfg.aggregate_check}&per_page=50")
     runs = sorted(runs.get("check_runs") or [], key=lambda r: r.get("started_at") or "")
     if not runs:
-        return "missing"
+        return "missing", {}
     last = runs[-1]
     if last.get("status") != "completed":
-        return "pending"
-    return "green" if last.get("conclusion") == "success" else "failing"
+        return "pending", last
+    return ("green" if last.get("conclusion") == "success" else "failing"), last
+
+
+def _ci_ok_on(cfg: common.Config, sha: str) -> str:
+    return _ci_ok_run(cfg, sha)[0]
+
+
+RUN_ID = re.compile(r"/actions/runs/(\d+)/")
+STARTED = frozenset({"success", "failure"})  # a step that concluded so ran on a runner
+
+
+def capacity_legs(cfg: common.Config, check_run: dict) -> tuple:
+    """The legs of a failed `ci-ok`'s workflow run, when its red is only runner capacity (lunate-lane#127: main at
+    23ad473c8, macOS `perf` and `verify` legs cancelled with 0 steps, 2026-12-23): `ci-ok` failed only at its
+    aggregating step, and every other job that did not pass was cancelled before a step ran. Else () — a real red,
+    and so is anything unread (no run id, a failed read)."""
+    match = RUN_ID.search(str(check_run.get("details_url") or check_run.get("html_url") or ""))
+    if not match:
+        return ()
+    try:
+        jobs = _api(f"repos/{cfg.slug}/actions/runs/{match.group(1)}/jobs?filter=latest&per_page=100").get("jobs")
+    except common.LaneError:
+        return ()
+    legs = []
+    for job in jobs or []:
+        conclusion, steps = job.get("conclusion"), job.get("steps") or []
+        if conclusion in ("success", "skipped", "neutral"):
+            continue
+        if job.get("name") == cfg.aggregate_check:
+            failed = {s.get("name") for s in steps if s.get("conclusion") == "failure"}
+            if failed != {cfg.aggregate_step}:
+                return ()
+        elif conclusion == "cancelled" and not any(s.get("conclusion") in STARTED for s in steps):
+            legs.append(str(job.get("name") or "?"))
+        else:
+            return ()
+    return tuple(sorted(legs))
 
 
 def _tag_sha(cfg: common.Config, tag: str) -> str | None:
@@ -562,11 +615,16 @@ def step_preflight(cfg: common.Config, v: Version, data: dict) -> str | None:
         raise Blocked(f"there is no milestone {v.base!r} in {cfg.slug}")
     # open cards in it do not hold the release: they move to the next milestone at the cut (step_forward)
     sha = common.git(cfg.checkout, "rev-parse", ref).strip()
-    state = _ci_ok_on(cfg, sha)
+    state, check_run = _ci_ok_run(cfg, sha)
     if state == "pending":
         return f"{cfg.aggregate_check} is still running on {cfg.base} at {sha[:9]}"
     if state != "green":
-        raise Blocked(f"{cfg.base} is not green at {sha[:9]} ({cfg.aggregate_check} {state})")
+        legs = capacity_legs(cfg, check_run) if state == "failing" else ()
+        if legs:
+            raise MainRed(f"{cfg.base} red: {CAPACITY} at {sha[:9]} ({', '.join(legs)} cancelled before a step)",
+                          sha, CAPACITY, legs)
+        raise MainRed(f"{cfg.base} is not green at {sha[:9]} ({cfg.aggregate_check} {state})", sha,
+                      f"{cfg.aggregate_check} {state}")
     self_test(cfg, sha)
     return None
 
@@ -1040,14 +1098,41 @@ def advance(cfg: common.Config) -> str:
 
 
 def tick(cfg: common.Config, job: str) -> None:
-    """The feeder's call: advance an open release under its own lock; a release run by hand right now wins."""
+    """The feeder's call: advance an open release under its own lock; a release run by hand right now wins.
+
+    A red main is said once per head and cause (lunate-lane#127: the same FAILED every 10 minutes from 16:10 on
+    2026-12-23), recorded as the intent's `main_red`: a repeat logs nothing and fails nothing. Runner capacity is
+    logged as such and never fails the tick; any other red fails it, once. Any other outcome clears the record."""
     if intent() is None:
         return
     try:
         with common.job_lock(JOB):
-            common.log(job, advance(cfg))
+            try:
+                line = advance(cfg)
+            except MainRed as exc:
+                data = intent() or {}
+                key = f"{exc.sha} {exc.cause}"
+                if data.get("main_red") == key:
+                    return
+                data["main_red"] = key
+                _write(data)
+                if exc.capacity:
+                    common.log(job, f"release {data.get('version')} — {exc}")
+                    return
+                raise
+            except Blocked:
+                _forget_main_red()
+                raise
+            _forget_main_red()
+            common.log(job, line)
     except common.LockBusy:
         common.log(job, "a release run holds its lock — the next tick advances it")
+
+
+def _forget_main_red() -> None:
+    data = intent()
+    if data is not None and data.pop("main_red", None) is not None:
+        _write(data)
 
 
 def status() -> str:

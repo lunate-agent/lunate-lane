@@ -134,6 +134,136 @@ class PreflightTests(ReleaseCase):
         self.assertIsNone(self.run_step())
 
 
+
+HEAD_A, HEAD_B = "23ad473c8217fc539f77df9f46e0ff6271decf1a", "9b1e0c4d2" + "0" * 31
+CAPACITY_JOBS = [  # main's CI run 51297567764 at 23ad473c8, 2026-12-23: macOS legs cancelled with 0 steps
+    {"name": "build", "conclusion": "success", "steps": [{"name": "Build", "conclusion": "success"}]},
+    {"name": "perf (macos-latest)", "conclusion": "cancelled", "steps": []},
+    {"name": "verify (macos-latest, 1/2)", "conclusion": "cancelled", "steps": []},
+    {"name": "verify (macos-latest, 2/2)", "conclusion": "cancelled", "steps": []},
+    {"name": "ci-ok", "conclusion": "failure", "steps": [{"name": "Set up job", "conclusion": "success"},
+                                                         {"name": "Every required job succeeded",
+                                                          "conclusion": "failure"}]},
+]
+
+
+class MainRedTests(ReleaseCase):
+    """lunate-lane#127: a red main is said once per head and cause; runner capacity is not FAILED."""
+
+    run_step = PreflightTests.run_step
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.routes.update({
+            "repos/lunate-agent/lunate/pulls?": [],
+            "repos/lunate-agent/lunate/milestones": [{"title": "0.5.0", "number": 7, "open_issues": 0, "state": "open"}],
+        })
+        for patch in (mock.patch.object(release, "_main_props", return_value="0.4.0"),
+                      mock.patch.object(release, "_has", return_value=True), mock.patch.object(release, "self_test")):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.jobs = [dict(j) for j in CAPACITY_JOBS]
+        self.red_at(HEAD_A)
+        self.routes["repos/lunate-agent/lunate/actions/runs/"] = lambda path: {"jobs": self.jobs}
+
+    def red_at(self, sha: str) -> None:
+        common.git.return_value = sha
+        self.routes["repos/lunate-agent/lunate/commits/"] = {"check_runs": [{
+            "status": "completed", "conclusion": "failure", "started_at": "2026-12-23T15:39:59Z",
+            "details_url": "https://github.com/lunate-agent/lunate/actions/runs/51297567764/job/158717250845"}]}
+
+    def green(self) -> None:
+        self.routes["repos/lunate-agent/lunate/commits/"] = {"check_runs": [{"status": "completed",
+                                                                             "conclusion": "success"}]}
+
+    def log(self) -> list[str]:
+        path = self.cfg.state / "logs" / "feed.log"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def tick(self) -> None:
+        with mock.patch.object(release, "STEPS", (("preflight", release.step_preflight),
+                                                  ("pr", lambda *a: "the release pull request"))):
+            release.tick(self.cfg, "feed")
+
+    def test_only_cancelled_before_a_step_legs_are_runner_capacity(self) -> None:
+        with self.assertRaises(release.MainRed) as caught:
+            self.run_step()
+        self.assertEqual(caught.exception.cause, "runner capacity")
+        self.assertEqual(caught.exception.legs, ("perf (macos-latest)", "verify (macos-latest, 1/2)",
+                                                 "verify (macos-latest, 2/2)"))
+        self.assertIn("main red: runner capacity at 23ad473c8 (perf (macos-latest), ", str(caught.exception))
+
+    def test_anything_else_is_a_real_red(self) -> None:
+        started = {"name": "Set up job", "conclusion": "success"}
+        cases = {
+            "a leg with a failing step": lambda j: j[1].update(conclusion="failure",
+                                                               steps=[{"name": "Test", "conclusion": "failure"}]),
+            "a leg cancelled after a step ran": lambda j: j[1].update(steps=[started]),
+            "ci-ok failing at another step": lambda j: j[4]["steps"].append({"name": "Read", "conclusion": "failure"}),
+            "a timed-out leg": lambda j: j[2].update(conclusion="timed_out"),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                self.jobs = [dict(j, steps=list(j["steps"])) for j in CAPACITY_JOBS]
+                change(self.jobs)
+                with self.assertRaises(release.MainRed) as caught:
+                    self.run_step()
+                self.assertEqual(caught.exception.cause, "ci-ok failing")
+                self.assertIn("main is not green at 23ad473c8 (ci-ok failing)", str(caught.exception))
+
+    def test_an_unreadable_run_is_a_real_red(self) -> None:
+        def refuse(path):
+            raise common.GhError("HTTP 502")
+
+        self.routes["repos/lunate-agent/lunate/actions/runs/"] = refuse
+        with self.assertRaises(release.MainRed) as caught:
+            self.run_step()
+        self.assertEqual(caught.exception.cause, "ci-ok failing")
+        self.routes["repos/lunate-agent/lunate/commits/"]["check_runs"][0].pop("details_url")
+        with self.assertRaises(release.MainRed) as caught:
+            self.run_step()
+        self.assertEqual(caught.exception.cause, "ci-ok failing")
+
+    def test_runner_capacity_is_said_once_and_never_fails_the_tick(self) -> None:
+        for _ in range(3):
+            self.tick()
+        self.assertEqual(self.log(), [self.log()[0]])
+        self.assertIn("feed: release 0.5.0 — main red: runner capacity at 23ad473c8", self.log()[0])
+        self.assertNotIn("FAILED", self.log()[0])
+        self.assertIn("preflight: blocked — main red: runner capacity", release.status())
+
+    def test_a_real_red_fails_the_first_tick_only(self) -> None:
+        self.jobs[1].update(conclusion="failure", steps=[{"name": "Test", "conclusion": "failure"}])
+        with self.assertRaisesRegex(release.MainRed, "main is not green at 23ad473c8 \\(ci-ok failing\\)"):
+            self.tick()
+        self.tick()
+        self.tick()
+        self.assertEqual(self.log(), [])  # run_job logs the raised one as FAILED; the repeats log nothing
+
+    def test_a_new_head_or_cause_is_said_again_and_getting_past_the_preflight_clears_it(self) -> None:
+        self.tick()
+        self.red_at(HEAD_B)  # a new head, still capacity
+        self.tick()
+        self.assertEqual(len(self.log()), 2)
+        self.assertIn("at 9b1e0c4d2", self.log()[1])
+        self.jobs[1].update(conclusion="failure", steps=[{"name": "Test", "conclusion": "failure"}])
+        with self.assertRaises(release.MainRed):  # the same head, a new cause
+            self.tick()
+        self.green()
+        self.tick()
+        self.assertNotIn("main_red", release.intent())
+        self.assertIn("pr: waits on the release pull request", self.log()[-1])
+        self.jobs = [dict(j) for j in CAPACITY_JOBS]
+        self.red_at(HEAD_B)  # red again at a head already said: said again, the record was cleared
+        self.tick()
+        self.assertIn("main red: runner capacity at 9b1e0c4d2", self.log()[-1])
+
+    def test_a_person_running_the_release_still_hears_it_every_time(self) -> None:
+        for _ in range(2):
+            with self.assertRaises(release.MainRed):
+                release.advance(self.cfg)
+
+
 class GateTests(ReleaseCase):
     """The one human gate: only the maintainer's approval at the head lands the release pull request."""
 
