@@ -825,7 +825,7 @@ def processes_in(path: pathlib.Path) -> dict:
     root = os.path.realpath(path)
     lsof = lsof_path()
     try:
-        done = subprocess.run([lsof, "-w", "-n", "-P", "-d", "cwd", "-Fpn"], capture_output=True, text=True,
+        done = subprocess.run([lsof, "-b", "-w", "-n", "-P", "-d", "cwd", "-Fpn"], capture_output=True, text=True,
                               timeout=60)
     except (OSError, subprocess.SubprocessError) as exc:
         raise ProcessesError(f"lsof could not be run to find the processes in {path} "

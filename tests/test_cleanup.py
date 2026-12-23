@@ -237,6 +237,15 @@ class FinishedCardTests(unittest.TestCase):
             found = harness.processes_in(path)
         self.assertEqual(sorted(found), [4242, 4444])
 
+    def test_lsof_runs_without_calls_that_block_on_a_dead_mount(self) -> None:
+        """lunate-lane#124: a stale `hard` NFS mount made every plain `lsof` take ~20 s, and a stuck child held its
+        pipe open for good; `-b` keeps lsof off the kernel calls (a mount point's stat) that block on it."""
+        done = subprocess.CompletedProcess([], 0, stdout="p4242\nfcwd\nn/\n", stderr="")
+        with mock.patch.object(harness.subprocess, "run", return_value=done) as run:
+            harness.processes_in(self.state.root)
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[1:], ["-b", "-w", "-n", "-P", "-d", "cwd", "-Fpn"])
+
     def test_a_worktree_it_cannot_empty_is_kept_by_name_and_every_other_card_still_goes(self) -> None:
         """lsof cannot read one card's processes: that worktree stays (never removed from under a process it
         could not see), the digest lists it under "Kept by cleanup", the other finished card is still removed and
