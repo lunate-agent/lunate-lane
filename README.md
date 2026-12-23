@@ -544,6 +544,11 @@ fails with it, and the digest's first line says it.
    `ci-ok` is green, the version is newer than `<Version>` on main, and main's `scripts/changelog-assemble` has
    `--release`. Then the self-test: every helper in `release.HELPERS` runs once with `--help` the way a step runs
    it (`python3 -I`, in the session sandbox), so an import error blocks here rather than halfway through.
+   A red main is said once per head and cause, not every tick (lunate-lane#127): the feeder records it as the
+   release's `main_red`, and a repeat logs nothing and fails nothing. When every leg that did not pass was
+   cancelled before a step ran and `ci-ok` failed only at its aggregating step, the tick logs `main red: runner
+   capacity at <sha> (<legs> cancelled before a step)` and does not fail; any other red fails the tick once.
+   `lane.py release` and the status line still say it every time.
 2. **pr**: `release/<version>`, `chore(release): <version>`, by `lunate-worker`. `changelog-assemble --release
    <version>` and `--check` run in the session sandbox on a fresh worktree. The result may change only
    `CHANGELOG.md` and `Directory.Build.props` and delete fragments. The pull request is ready, not armed, and its
