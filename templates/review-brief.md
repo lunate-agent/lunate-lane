@@ -75,7 +75,10 @@ finish the review before you run it.
 - a missing changelog fragment, or a missing or misplaced archive;
 - a fragment bullet that is not a release note: one that addresses the reviewer, describes the process
   (triage, rework, a response to a review, CI history) or claims an acceptance check's status (Changelog,
-  above);
+  above). `### Development` is the heading an eval, CI or dev-tooling change belongs under: a fragment that uses
+  it is never blocking for that;
+- a fragment for a change that breaks a public type, a setting or an extension API whose bullet does not start
+  with `Breaking:`;
 - an OpenSpec lifecycle violation (a hand-edited spec, an archive that is not the last commit of the round that
   made it, a reverted archive, a delta that contradicts main's spec or another open PR unannounced, a spec
   conflict resolved by hand).

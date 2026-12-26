@@ -527,6 +527,30 @@ class ReleaseNotes108Tests(unittest.TestCase):
                       "process\n  (triage, rework, a response to a review, CI history) or claims an acceptance "
                       "check's status", blocking)
 
+    def sections(self) -> tuple[str, str]:
+        """The rendered brief's changelog check and its blocking list, with line breaks folded."""
+        text = self.render(pull(1225, 9, title="FreeHand as a baseline arm"))
+        return (" ".join(text[text.index("5. **Changelog**"):text.index("6. **Scope**")].split()),
+                " ".join(text[text.index("**REQUEST_CHANGES only for a blocking finding**"):
+                              text.index("**Check the committed change")].split()))
+
+    def test_121_a_development_fragment_is_never_sent_back_for_its_heading(self) -> None:
+        """lunate#1225, #1227 and #1229 (2026-12-25): each was sent back only for using `### Development`."""
+        changelog, blocking = self.sections()
+        self.assertIn("for an eval, CI or dev-tooling change, what changed for someone working on Lunate, under "
+                      "`### Development`", changelog)
+        self.assertIn("**never request changes because a fragment uses it**", changelog)
+        self.assertNotIn("every line of it is a user-facing change", changelog)
+        self.assertIn("`### Development` is the heading an eval, CI or dev-tooling change belongs under: a fragment "
+                      "that uses it is never blocking for that", blocking)
+
+    def test_121_a_breaking_change_without_its_prefix_is_blocking(self) -> None:
+        changelog, blocking = self.sections()
+        self.assertIn("A bullet for a change that breaks a public type, a setting or an extension API must start with "
+                      "`Breaking:`; a missing prefix there is **blocking**.", changelog)
+        self.assertIn("- a fragment for a change that breaks a public type, a setting or an extension API whose "
+                      "bullet does not start with `Breaking:`;", blocking)
+
     def test_a_release_pull_request_is_not_held_to_a_fragment_it_does_not_have(self) -> None:
         self.assertNotIn(review.RELEASE_NOTES, review.fragment_check(pull(1167, None, title="chore(release): 0.10.0"),
                                                                      True))

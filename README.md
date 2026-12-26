@@ -397,14 +397,18 @@ hold, and so does a worker run already started. `lane.py rereview`, a maintainer
    acceptance check not met, a behaviour or spec defect, a red or missing required gate, a missing changelog
    fragment or archive, a fragment bullet that is not a release note (lunate-lane#108: one that addresses the
    reviewer, describes the process — triage, rework, review responses, CI history — or claims an acceptance
-   check's status), an OpenSpec lifecycle violation, a scope violation (a change outside the card's
+   check's status), a breaking change whose bullet lacks the `Breaking:` prefix, an OpenSpec lifecycle
+   violation, a scope violation (a change outside the card's
    `area/*`, which the brief names; a small cleanup in the card's own area is not one — and overlap with another
    open pull request never is: a merge conflict is a rework already), and a test the acceptance asks for that would pass with the change reverted (any
    other such test is non-blocking). Everything else — wording, style, the pull request's
    description, suggestions — goes under **Non-blocking** in an approval.
    **A fragment is release notes** (lunate-lane#108: 0.10.0 assembled 564 lines, much of it triage and rework
    history). `changes/<pr>.md` ships word for word: each bullet says what changed for someone using Lunate, in
-   1–3 sentences, under Added/Changed/Fixed. Everything the reviewer needs — a triage, how each finding was
+   1–3 sentences, under Added/Changed/Fixed. An eval, CI or dev-tooling change goes under `### Development`, and
+   the reviewer never sends a fragment back for using that heading (lunate-lane#121: lunate#1225, #1227 and #1229
+   each lost a round to it); a change that breaks a public type, a setting or an extension API starts its bullet
+   with `Breaking:`. Everything the reviewer needs — a triage, how each finding was
    answered, each acceptance check's status, why there is no OpenSpec change, a Decision reference — goes in the
    worker's session report, which the lane posts on the pull request in place of a description the worker
    cannot edit, or in the OpenSpec proposal. Test evidence is CI's: the reviewer

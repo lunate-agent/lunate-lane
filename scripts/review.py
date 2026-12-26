@@ -388,13 +388,19 @@ RELEASE_CHECK = ("this is a release pull request (a `release/<version>` branch o
                  "(`openspec/changes/**/proposal.md`): check it there.")
 
 
-# lunate-lane#108: the 0.10.0 changelog assembled 564 lines, much of it triage and rework history for the reviewer
+# lunate-lane#108: the 0.10.0 changelog assembled 564 lines, much of it triage and rework history for the reviewer.
+# lunate-lane#121: lunate#1225, #1227 and #1229 were each sent back only for using `### Development`
 RELEASE_NOTES = ("The fragment ships word for word as release notes: every bullet says what changed for someone using "
-                 "Lunate, in 1–3 sentences, under `Added`, `Changed` or `Fixed`. A bullet that addresses the "
+                 "Lunate, in 1–3 sentences, under `### Added`, `### Changed` or `### Fixed` — or, for an eval, CI or "
+                 "dev-tooling change, what changed for someone working on Lunate, under `### Development`. "
+                 "`### Development` is a valid heading: **never request changes because a fragment uses it**; if "
+                 "another heading would fit better, say so under **Non-blocking**. A bullet for a change that breaks a "
+                 "public type, a setting or an extension API must start with `Breaking:`; a missing prefix there is "
+                 "**blocking**. A bullet that addresses the "
                  "reviewer, describes the process (a triage, the rework, a response to a review, CI history) or "
                  "claims an acceptance check's status (met, not met, a measurement still open) is **blocking**: "
                  "quote it, and say it belongs in the worker's report. A long fragment is fine only when every line "
-                 "of it is a user-facing change.")
+                 "of it is such a change.")
 
 
 def fragment_check(p: github.Pull, fragments: bool) -> str:

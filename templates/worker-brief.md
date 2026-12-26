@@ -78,10 +78,16 @@ specs and the code — nobody will answer them for you.
 **The fragment is release notes, nothing else.** It ships word for word in the release's changelog to people
 who use Lunate (lunate-lane#108: the 0.10.0 changelog ran to 564 lines of review triage and rework history).
 Each bullet says what changed for someone using Lunate — what they can now do, what behaves differently, what
-no longer breaks — in 1–3 sentences, under `### Added`, `### Changed` or `### Fixed`. Never write into it a
-triage, the rework history, a response to a review, an acceptance check's status (met, not met, needs a
-measured run), why there is no OpenSpec change, a Decision reference, CI history, or anything addressed to the
-reviewer: the reviewer blocks a fragment that does.
+no longer breaks — in 1–3 sentences, under `### Added`, `### Changed` or `### Fixed`.
+
+- An eval, CI or dev-tooling change that is not user-facing goes under `### Development`, not `### Added`: its
+  bullet says what changed for someone working on Lunate.
+- A change that breaks a public type, a setting or an extension API starts its bullet with `Breaking:`. The
+  reviewer blocks a fragment that leaves the prefix out.
+
+Never write into the fragment a triage, the rework history, a response to a review, an acceptance check's status
+(met, not met, needs a measured run), why there is no OpenSpec change, a Decision reference, CI history, or
+anything addressed to the reviewer: the reviewer blocks a fragment that does.
 
 **Statements a reviewer needs go into your report, not the fragment.** You cannot edit the pull request's
 description; your final report (below) stands in for it: the lane posts it on the pull request, and the reviewer

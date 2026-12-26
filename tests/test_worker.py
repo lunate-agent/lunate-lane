@@ -415,8 +415,8 @@ class BriefTests(unittest.TestCase):
             self.assertIn("in 1–3 sentences, under `### Added`, `### Changed` or `### Fixed`", changelog)
             for banned in ("triage", "the rework history", "a response to a review", "an acceptance check's status",
                            "why there is no OpenSpec change", "a Decision reference", "CI history",
-                           "anything addressed to the\nreviewer"):
-                self.assertIn(banned, changelog[:changelog.index("**Statements a reviewer needs")])
+                           "anything addressed to the reviewer"):
+                self.assertIn(banned, " ".join(changelog[:changelog.index("**Statements a reviewer needs")].split()))
             self.assertIn("**Statements a reviewer needs go into your report, not the fragment.**", changelog)
             self.assertIn("your final report (below) stands in for it", changelog)
             self.assertIn("a\nrework's report states all of it again", changelog)
@@ -426,6 +426,17 @@ class BriefTests(unittest.TestCase):
             self.assertIn("except a measured run, which you state in your report and stop", text)
             self.assertNotIn("in this pull request's `changes/<pr>.md`", text)
             self.assertLess(text.index("not the fragment."), text.index(ISSUE["body"]))
+
+    def test_121_the_brief_names_the_development_heading_and_the_breaking_prefix(self) -> None:
+        for pr in (None, 812):
+            with self.subTest(pr=pr):
+                text = worker.brief(self.cfg, ISSUE, pathlib.Path("/w"), pr, "", True)
+                changelog = " ".join(text[text.index("## The changelog"):
+                                          text.index("## Tests: run only the named ones")].split())
+                self.assertIn("An eval, CI or dev-tooling change that is not user-facing goes under "
+                              "`### Development`, not `### Added`", changelog)
+                self.assertIn("A change that breaks a public type, a setting or an extension API starts its bullet "
+                              "with `Breaking:`.", changelog)
 
     def test_the_brief_carries_the_spec_conflict_rule_and_asks_for_intent_decisions(self) -> None:
         text = worker.brief(self.cfg, ISSUE, pathlib.Path("/w"), None, "", True)
