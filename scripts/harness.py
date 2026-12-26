@@ -900,6 +900,19 @@ def _running(pid: int) -> bool:
     return bool(done.stdout.strip()) and not done.stdout.strip().startswith("Z")
 
 
+def _group_running(pgid: int) -> bool:
+    """A member of the process group still runs (a zombie has stopped, it is only unreaped). An unreadable process
+    table is an error, never "nothing runs"."""
+    try:
+        done = subprocess.run(["ps", "-axo", "pgid=,stat="], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise StateError(f"ps could not be run to check group {pgid} ({exc.__class__.__name__})") from exc
+    if done.returncode or not done.stdout.strip():
+        raise StateError(f"ps failed ({done.returncode}) checking group {pgid}: {done.stderr.strip()[:120]}")
+    rows = (line.split() for line in done.stdout.splitlines())
+    return any(len(row) == 2 and row[0] == str(pgid) and not row[1].startswith("Z") for row in rows)
+
+
 def reap_session(card: int, session: tuple | None, grace: float = 10.0) -> bool:
     """Kill the Pi session a dead driver left behind. `session` is the recorded (process group, session id); only
     a group whose leader still runs with exactly that session id is touched — a recycled pid, or another session
@@ -930,6 +943,9 @@ def reap_session(card: int, session: tuple | None, grace: float = 10.0) -> bool:
                     return True
                 time.sleep(0.1)
     except PermissionError as exc:
+        # macOS answers EPERM, not ESRCH, for a group whose members have all exited unreaped (lunate-lane#136)
+        if not _group_running(session_pgid):
+            return True
         raise StateError(f"the orphaned session of card #{card} (group {session_pgid}) could not be signalled: "
                          f"{exc}") from exc
     raise StateError(f"the orphaned session of card #{card} (group {session_pgid}) survived SIGKILL")

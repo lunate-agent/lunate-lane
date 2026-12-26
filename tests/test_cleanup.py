@@ -514,6 +514,36 @@ class ReviewReapTests(unittest.TestCase):
         self.assertEqual(list((self.cfg.state / "reviewing").iterdir()), [])
         self.assertIn("cleared the review of #77", (self.cfg.state / "logs" / "review.log").read_text())
 
+    def session(self) -> subprocess.Popen:
+        """A stand-in session that nothing reaps until the test is over: killed, it stays a zombie."""
+        session = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)", "--session-id",
+                                    "review-78-x"], start_new_session=True)
+        self.addCleanup(session.wait)
+        self.addCleanup(session.kill)
+        time.sleep(0.3)
+        return session
+
+    def test_136_a_killed_session_that_is_not_reaped_yet_is_gone(self) -> None:
+        """macOS answers EPERM for its group, which read as a session that could not be signalled."""
+        session = self.session()
+        self.assertTrue(harness.reap_session(78, (session.pid, "review-78-x"), grace=2.0))
+        self.assertFalse(harness._group_running(session.pid))
+
+    def test_136_a_running_session_that_cannot_be_signalled_and_an_unread_process_table_are_errors(self) -> None:
+        session = self.session()
+        self.assertTrue(harness._group_running(session.pid))
+        with mock.patch.object(harness.os, "killpg", side_effect=PermissionError(1, "Operation not permitted")):
+            with self.assertRaisesRegex(common.StateError, "could not be signalled"):
+                harness.reap_session(78, (session.pid, "review-78-x"))
+            with mock.patch.object(harness, "_command", return_value="pi --session-id review-78-x"):
+                for answer in ({"side_effect": OSError("no ps")},
+                               {"return_value": subprocess.CompletedProcess([], 1, "", "ps: denied")},
+                               {"return_value": subprocess.CompletedProcess([], 0, "", "")}):
+                    with self.subTest(answer), mock.patch.object(harness.subprocess, "run", **answer):
+                        with self.assertRaisesRegex(common.StateError, "ps (could not be run|failed)"):
+                            harness.reap_session(78, (session.pid, "review-78-x"))
+        self.assertIsNone(session.poll())
+
     def test_a_dead_review_whose_worktree_cannot_be_emptied_is_kept_and_the_reviews_due_still_run(self) -> None:
         """Two dead review runs: #850's worktree has a process lsof cannot see, #817's does not. #817 is cleared,
         #850 keeps its worktree and record (tried again next tick), and the review due now is still posted."""
