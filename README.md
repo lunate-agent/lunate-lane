@@ -596,7 +596,10 @@ fails with it, and the digest's first line says it.
    the fill changes nothing, main already carries them: the step is recorded as done with no pull request.
 8. **mirror** (stable only): the Homebrew tap's formula and the Scoop bucket's manifest get main's copies, through
    the contents API as `lunate-worker`. The App must be installed on both repositories.
-9. **smoke**: `smoke.yml -f tag=v<version>`, dispatched once and waited for.
+9. **smoke**: `smoke.yml -f tag=v<version>`, dispatched once and waited for. Its `smoke-gate` job decides, not the
+   run's conclusion (lunate-lane#132): the gate passes a macOS leg that never got a runner, and the run still ends
+   `failure` (lunate#1231). The release then goes on, and `macOS smoke not run: capacity (<legs>)` is logged once,
+   kept in the release's record and shown in its done line. A run with no `smoke-gate` job is judged by its conclusion.
 10. **close** (stable only): anything opened in the milestone since the cut moves forward too. Then the milestone
     is closed and read back closed with no open item, so its counts are what shipped.
 
