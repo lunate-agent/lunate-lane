@@ -1,5 +1,6 @@
 """The release job (lunate-lane#21): each step's decision, with GitHub replaced. No network."""
 
+import datetime
 import io
 import json
 import pathlib
@@ -594,6 +595,63 @@ class SmokeGateTests(ReleaseCase):
 
         self.routes["repos/lunate-agent/lunate/actions/runs/9/jobs"] = unread
         with self.assertRaisesRegex(common.LaneError, "502"):
+            self.smoke()
+
+    def capacity_red(self, attempt: int = 1, hours: float = 0.5, leg: str = "macos") -> dict:
+        """lunate#1231's shape between attempts: one leg never got a runner, and the gate failed for it."""
+        ended = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)
+        self.legs("failure", **{leg: "cancelled"})
+        for job in self.jobs:
+            job.update(completed_at=ended.strftime("%Y-%m-%dT%H:%M:%SZ"), runner_id=661, runner_name="GitHub Actions 61",
+                       steps=[{"name": "Run", "conclusion": job["conclusion"]}])
+        red = next(j for j in self.jobs if j["conclusion"] == "cancelled")
+        red.update(runner_id=0, runner_name="", steps=[])
+        self.run_.update(run_attempt=attempt, conclusion="failure")
+        return red
+
+    def test_134_a_coming_capacity_retry_is_waited_for_and_no_tick_fails(self) -> None:
+        for attempt in (1, 2, 3):
+            for leg in ("macos", "windows"):
+                with self.subTest(attempt=attempt, leg=leg):
+                    self.capacity_red(attempt, leg=leg)
+                    self.assertIn(f"a runner for smoke ({leg}-latest): attempt {attempt} of 4 got none", self.smoke())
+        self.capacity_red(hours=3.5)  # due at 2 h; the scheduled scan may start late
+        with mock.patch.object(release, "STEPS", (("smoke", release.step_smoke),)):
+            release.tick(self.cfg, "feed")
+            release.tick(self.cfg, "feed")
+        self.assertIn("smoke: waits on a runner for smoke (macos-latest)", release.status())
+        self.assertNotIn("FAILED", sys.stdout.getvalue())
+
+    def test_134_the_release_goes_on_once_a_later_attempts_gate_passes(self) -> None:
+        with mock.patch.object(release, "STEPS", (("smoke", release.step_smoke),)):
+            self.capacity_red(attempt=3)
+            self.assertIn("attempt 3 of 4", release.advance(self.cfg))
+            self.capacity_red(attempt=4)
+            self.jobs[-1]["conclusion"] = "success"
+            self.assertEqual(release.advance(self.cfg), f"release 0.5.0 — done; {self.NOTE}")
+
+    def test_134_no_retry_is_coming_so_it_blocks(self) -> None:
+        cases = {
+            "the leg ran and failed": lambda red: red.update(conclusion="failure", runner_id=7, runner_name="r",
+                                                             steps=[{"name": "Run", "conclusion": "failure"}]),
+            "cancelled on a runner": lambda red: red.update(runner_id=7, runner_name="r"),
+            "cancelled after a step": lambda red: red.update(steps=[{"name": "Run", "conclusion": "success"}]),
+            "no runner fields": lambda red: (red.pop("runner_id"), red.pop("runner_name")),
+            "another leg failed": lambda red: self.jobs[0].update(conclusion="failure"),
+            "only the gate failed": lambda red: red.update(conclusion="success"),
+            "attempt 4": lambda red: self.run_.update(run_attempt=4),
+            "no attempt": lambda red: self.run_.pop("run_attempt"),
+            "no completion time": lambda red: red.pop("completed_at"),
+            "an unreadable time": lambda red: red.update(completed_at="soon"),
+            "no gate": lambda red: self.jobs.pop(),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                change(self.capacity_red())
+                with self.assertRaisesRegex(release.Blocked, "--resmoke"):
+                    self.smoke()
+        self.capacity_red(hours=4.1)
+        with self.assertRaises(release.Blocked):
             self.smoke()
 
     def test_resmoke_clears_the_note(self) -> None:
