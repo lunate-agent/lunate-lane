@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import datetime
 import fnmatch
 import io
 import json
@@ -1044,13 +1045,47 @@ def step_mirror(cfg: common.Config, v: Version, data: dict) -> str | None:
 
 SMOKE_GATE = "smoke-gate"
 PASSED_JOB = ("success", "skipped", "neutral")
+# lunate's ci-capacity-retry.yml (lunate#1231): four attempts, each two hours after the last job of the one before it,
+# from a scheduled scan every 15 minutes that GitHub may start late. Past the grace no retry is coming.
+CAPACITY_ATTEMPTS = 4
+CAPACITY_RETRY_GRACE = datetime.timedelta(hours=4)
 
 
-def _smoke_verdict(cfg: common.Config, run: dict) -> tuple[bool, str]:
+def _smoke_jobs(cfg: common.Config, run: dict) -> list:
+    return _api(f"repos/{cfg.slug}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100").get("jobs") or []
+
+
+def _never_acquired(job: dict) -> bool:
+    """Cancelled before it got a runner, by the rule of lunate's scripts/ci-issue-triage. A missing field proves
+    nothing."""
+    return (job.get("conclusion") == "cancelled" and job.get("steps") == []
+            and (job.get("runner_id") == 0 or job.get("runner_name") == ""))
+
+
+def _capacity_retry(run: dict, jobs: list) -> str | None:
+    """What a smoke run whose gate failed still waits for: the capacity retry lunate#1231 makes when every leg that did
+    not pass never got a runner (lunate-lane#134: FAILED every 10 minutes between attempts). None when no retry is
+    coming, and so when anything needed to tell is unread."""
+    if not any(j.get("name") == SMOKE_GATE for j in jobs):
+        return None  # smoke.yml before lunate#1231
+    red = [j for j in jobs if j.get("name") != SMOKE_GATE and j.get("conclusion") not in PASSED_JOB]
+    attempt = run.get("run_attempt")
+    if not red or not all(map(_never_acquired, red)) or not isinstance(attempt, int) or attempt >= CAPACITY_ATTEMPTS:
+        return None
+    try:
+        ended = max(datetime.datetime.fromisoformat(str(j["completed_at"]).replace("Z", "+00:00")) for j in jobs)
+        if datetime.datetime.now(datetime.timezone.utc) - ended > CAPACITY_RETRY_GRACE:
+            return None
+    except (KeyError, ValueError, TypeError):
+        return None
+    return (f"a runner for {', '.join(sorted(str(j.get('name')) for j in red))}: attempt {attempt} of "
+            f"{CAPACITY_ATTEMPTS} got none, and lunate's capacity retry reruns it")
+
+
+def _smoke_verdict(run: dict, jobs: list) -> tuple[bool, str]:
     """Whether a completed smoke run passed, and a note on what did not. Its `smoke-gate` job decides, not the run
     (lunate-lane#132): the gate passes a macOS leg that never got a runner as "not run" (lunate#1231), and the run still
     ends failure. A run with no such job — smoke.yml before lunate#1231 — is judged by its own conclusion."""
-    jobs = _api(f"repos/{cfg.slug}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100").get("jobs") or []
     gate = [j for j in jobs if j.get("name") == SMOKE_GATE]
     red = [j for j in jobs if j not in gate and j.get("conclusion") not in PASSED_JOB]
     passed = all(j.get("conclusion") == "success" for j in gate or [run])
@@ -1074,8 +1109,12 @@ def step_smoke(cfg: common.Config, v: Version, data: dict) -> str | None:
     run = runs[0]
     if run.get("status") != "completed":
         return f"smoke.yml run {run['id']} on {v.tag}"
-    passed, note = _smoke_verdict(cfg, run)
+    jobs = _smoke_jobs(cfg, run)
+    passed, note = _smoke_verdict(run, jobs)
     if not passed:
+        retry = _capacity_retry(run, jobs)
+        if retry:
+            return retry
         raise Blocked(f"smoke.yml on {v.tag} did not pass ({note or run.get('conclusion')}): {run.get('html_url')} — "
                       f"fix it and `lane.py release {v.text} --resmoke`")
     if note and data.get("smoke_note") != note:  # the close step may wait: said once, kept in the release's record

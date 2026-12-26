@@ -600,6 +600,8 @@ fails with it, and the digest's first line says it.
    run's conclusion (lunate-lane#132): the gate passes a macOS leg that never got a runner, and the run still ends
    `failure` (lunate#1231). The release then goes on, and `macOS smoke not run: capacity (<legs>)` is logged once,
    kept in the release's record and shown in its done line. A run with no `smoke-gate` job is judged by its conclusion.
+   While lunate's capacity retry is still coming (every red leg never got a runner, before attempt 4, the last job under
+   4 hours ago), the step waits instead of blocking, so the ticks log no `FAILED` (lunate-lane#134).
 10. **close** (stable only): anything opened in the milestone since the cut moves forward too. Then the milestone
     is closed and read back closed with no open item, so its counts are what shipped.
 
