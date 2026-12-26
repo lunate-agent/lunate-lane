@@ -30,7 +30,7 @@ The feeder tick advances an open release every 10 minutes, so nothing waits in a
                reviewer identity once its diff touches only the channel manifests and the README, then enqueued;
                done with no pull request when the fill changes nothing (main already carries them)
     mirror     stable only: the Homebrew tap and the Scoop bucket get main's formula and manifest
-    smoke      smoke.yml on the tag, dispatched once and waited for
+    smoke      smoke.yml on the tag, dispatched once and waited for; its `smoke-gate` job decides
     close      stable only: anything opened in the milestone since the cut moves forward too, then the milestone is
                closed and read back with no open item, so its counts are what shipped
 
@@ -1042,6 +1042,23 @@ def step_mirror(cfg: common.Config, v: Version, data: dict) -> str | None:
     return None
 
 
+SMOKE_GATE = "smoke-gate"
+PASSED_JOB = ("success", "skipped", "neutral")
+
+
+def _smoke_verdict(cfg: common.Config, run: dict) -> tuple[bool, str]:
+    """Whether a completed smoke run passed, and a note on what did not. Its `smoke-gate` job decides, not the run
+    (lunate-lane#132): the gate passes a macOS leg that never got a runner as "not run" (lunate#1231), and the run still
+    ends failure. A run with no such job — smoke.yml before lunate#1231 — is judged by its own conclusion."""
+    jobs = _api(f"repos/{cfg.slug}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100").get("jobs") or []
+    gate = [j for j in jobs if j.get("name") == SMOKE_GATE]
+    red = [j for j in jobs if j not in gate and j.get("conclusion") not in PASSED_JOB]
+    passed = all(j.get("conclusion") == "success" for j in gate or [run])
+    if passed and red and all("macos" in str(j.get("name")) and j.get("conclusion") == "cancelled" for j in red):
+        return True, f"macOS smoke not run: capacity ({', '.join(sorted(str(j['name']) for j in red))})"
+    return passed, ", ".join(sorted(f"{j.get('name')} {j.get('conclusion')}" for j in red))
+
+
 def step_smoke(cfg: common.Config, v: Version, data: dict) -> str | None:
     dispatched = data.get("smoke_dispatched")
     if not dispatched:
@@ -1057,9 +1074,14 @@ def step_smoke(cfg: common.Config, v: Version, data: dict) -> str | None:
     run = runs[0]
     if run.get("status") != "completed":
         return f"smoke.yml run {run['id']} on {v.tag}"
-    if run.get("conclusion") != "success":
-        raise Blocked(f"smoke.yml on {v.tag} ended {run.get('conclusion')}: {run.get('html_url')} — fix it and "
-                      f"`lane.py release {v.text} --resmoke`")
+    passed, note = _smoke_verdict(cfg, run)
+    if not passed:
+        raise Blocked(f"smoke.yml on {v.tag} did not pass ({note or run.get('conclusion')}): {run.get('html_url')} — "
+                      f"fix it and `lane.py release {v.text} --resmoke`")
+    if note and data.get("smoke_note") != note:  # the close step may wait: said once, kept in the release's record
+        data["smoke_note"] = note
+        _write(data)
+        common.log(JOB, f"{v.text}: {note} — {run.get('html_url')}")
     return None
 
 
@@ -1172,7 +1194,7 @@ def advance(cfg: common.Config) -> str:
             return f"release {v.text} — {data['last']}"
     _finish(data, "released")
     common.log(JOB, f"{v.text} is released")
-    return f"release {v.text} — done"
+    return f"release {v.text} — done" + (f"; {data['smoke_note']}" if data.get("smoke_note") else "")
 
 
 def tick(cfg: common.Config, job: str) -> None:

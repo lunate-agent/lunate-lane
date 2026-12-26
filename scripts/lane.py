@@ -285,6 +285,7 @@ def ship_release(args) -> int:
         data = release.start(args.version, who)
         if args.resmoke:
             data.pop("smoke_dispatched", None)
+            data.pop("smoke_note", None)
             release._write(data)
         common.log(JOB, f"release {data['version']} — by {who}")
         try:

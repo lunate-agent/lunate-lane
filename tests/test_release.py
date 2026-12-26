@@ -185,6 +185,17 @@ class MainRedTests(ReleaseCase):
                                                   ("pr", lambda *a: "the release pull request"))):
             release.tick(self.cfg, "feed")
 
+    def test_a_green_ci_ok_job_passes_whatever_its_run_concluded(self) -> None:
+        """lunate-lane#132: `ci-ok` is read from its own check run. lunate#1231 passes it over a capacity-cancelled macOS
+        leg, and the run ends failure: the run is not read at all."""
+        self.green()
+
+        def run_read(path):
+            raise AssertionError(f"read the run: {path}")
+
+        self.routes["repos/lunate-agent/lunate/actions/runs/"] = run_read
+        self.assertIsNone(self.run_step())
+
     def test_only_cancelled_before_a_step_legs_are_runner_capacity(self) -> None:
         with self.assertRaises(release.MainRed) as caught:
             self.run_step()
@@ -507,6 +518,93 @@ class PublishedTests(ReleaseCase):
         self.assertIn("to start", self.published())
         runs.append({"id": 2, "status": "in_progress", "created_at": "t0", "head_sha": "new"})
         self.assertIn("run 2", self.published())
+
+
+class SmokeGateTests(ReleaseCase):
+    """lunate-lane#132: `smoke-gate` decides the smoke. lunate#1231's gate passes a macOS leg that never got a runner as
+    "not run", and the run still ends failure."""
+
+    NOTE = "macOS smoke not run: capacity (smoke (macos-latest))"
+
+    def setUp(self) -> None:
+        super().setUp()
+        data = self.data()
+        data["smoke_dispatched"] = "2026-12-26T10:00:00Z"
+        release._write(data)
+        self.run_ = {"id": 9, "status": "completed", "conclusion": "failure", "created_at": "2026-12-26T10:00:05Z",
+                     "html_url": "https://github.com/lunate-agent/lunate/actions/runs/9"}
+        self.jobs = []
+        self.routes["repos/lunate-agent/lunate/actions/workflows/smoke.yml"] = lambda p: {"workflow_runs": [self.run_]}
+        self.routes["repos/lunate-agent/lunate/actions/runs/9/jobs"] = lambda p: {"jobs": self.jobs}
+
+    def legs(self, gate: str | None, macos: str = "success", windows: str = "success") -> None:
+        self.jobs = [{"name": f"smoke ({os}-latest)", "conclusion": c}
+                     for os, c in (("ubuntu", "success"), ("macos", macos), ("windows", windows))]
+        if gate:
+            self.jobs.append({"name": "smoke-gate", "conclusion": gate})
+
+    def smoke(self):
+        return release.step_smoke(self.cfg, release.parse("0.5.0"), self.data())
+
+    def test_a_passed_gate_on_a_failed_run_releases_with_the_macos_note(self) -> None:
+        self.legs(gate="success", macos="cancelled")
+        closing = ["the milestone", None]
+        with mock.patch.object(release, "STEPS", (("smoke", release.step_smoke),
+                                                  ("close", lambda *a: closing.pop(0)))):
+            self.assertEqual(release.advance(self.cfg), "release 0.5.0 — close: waits on the milestone")
+            self.assertEqual(release.advance(self.cfg), f"release 0.5.0 — done; {self.NOTE}")
+        done = json.loads((self.cfg.state / "releases" / "0.5.0.json").read_text())
+        self.assertEqual((done["outcome"], done["smoke_note"]), ("released", self.NOTE))
+        self.assertEqual(sys.stdout.getvalue().count(self.NOTE), 1, "two ticks read the smoke; it is logged once")
+
+    def test_a_gate_that_did_not_pass_blocks_and_names_the_leg(self) -> None:
+        for gate, macos, windows, named in (("failure", "cancelled", "success", r"smoke \(macos-latest\) cancelled"),
+                                            ("failure", "failure", "success", r"smoke \(macos-latest\) failure"),
+                                            ("failure", "success", "cancelled", r"smoke \(windows-latest\) cancelled"),
+                                            ("cancelled", "success", "success", "failure"),
+                                            ("skipped", "success", "success", "failure")):
+            with self.subTest(gate=gate, macos=macos, windows=windows):
+                self.legs(gate, macos, windows)
+                with self.assertRaisesRegex(release.Blocked, rf"did not pass \({named}\).*--resmoke"):
+                    self.smoke()
+        self.assertNotIn("smoke_note", self.data())
+
+    def test_a_clean_run_has_no_note(self) -> None:
+        self.legs(gate="success")
+        self.run_["conclusion"] = "success"
+        self.assertIsNone(self.smoke())
+        self.assertNotIn("smoke_note", self.data())
+
+    def test_a_run_without_the_gate_is_judged_by_its_conclusion(self) -> None:
+        self.legs(gate=None, macos="cancelled")
+        with self.assertRaises(release.Blocked):
+            self.smoke()
+        self.legs(gate=None)
+        self.run_["conclusion"] = "success"
+        self.assertIsNone(self.smoke())
+
+    def test_a_run_still_going_waits_and_unread_jobs_never_pass(self) -> None:
+        self.legs(gate="success", macos="cancelled")
+        self.run_["status"] = "in_progress"  # a capacity retry: the last attempt's jobs are not the verdict
+        self.assertIn("run 9", self.smoke())
+        self.run_["status"] = "completed"
+
+        def unread(path):
+            raise common.LaneError("HTTP 502")
+
+        self.routes["repos/lunate-agent/lunate/actions/runs/9/jobs"] = unread
+        with self.assertRaisesRegex(common.LaneError, "502"):
+            self.smoke()
+
+    def test_resmoke_clears_the_note(self) -> None:
+        data = self.data()
+        data["smoke_note"] = self.NOTE
+        release._write(data)
+        with mock.patch.object(release, "STEPS", (("smoke", lambda *a: "smoke.yml"),)), \
+                mock.patch.object(harness, "exit_on_signals"):
+            self.assertEqual(lane.main(["release", "0.5.0", "--resmoke"]), 0)
+        self.assertNotIn("smoke_note", self.data())
+        self.assertNotIn("smoke_dispatched", self.data())
 
 
 class ChannelsTests(ReleaseCase):
